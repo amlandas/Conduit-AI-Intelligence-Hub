@@ -129,6 +129,10 @@ type VectorSearchResult struct {
 	Title      string            // Document title
 	Content    string            // Chunk content
 	Metadata   map[string]string // Additional metadata
+
+	// Passage carries where the passage sits and when it is from (phase 1),
+	// filled from the same columns the lexical path reads.
+	Passage SearchHit
 }
 
 // VectorSearchOptions configures vector search behavior.
@@ -138,6 +142,14 @@ type VectorSearchOptions struct {
 	SourceIDs  []string // Filter by source IDs
 	PathPrefix string   // Filter by document path prefix
 	MinScore   float64  // Minimum similarity score threshold
+
+	// Phase 1 filters, pushed into the scan so ranking happens within the
+	// filtered set.
+	MimeTypes   []string
+	DocumentIDs []string
+	Kind        string
+	Since       time.Time
+	Until       time.Time
 }
 
 // EntityVectorPoint represents a KAG entity embedding to store.
@@ -728,10 +740,24 @@ func (vi *SQLiteVectorIndex) buildScanQuery(opts VectorSearchOptions) (string, [
 		where []string
 	)
 
+	f := filterArgs{
+		MimeTypes:   opts.MimeTypes,
+		DocumentIDs: opts.DocumentIDs,
+		Kind:        opts.Kind,
+		Since:       opts.Since,
+		Until:       opts.Until,
+	}
+	joinDocs := opts.PathPrefix != "" || f.active()
+
 	b.WriteString(`SELECT v.chunk_id, v.norm, v.embedding FROM kb_vectors v`)
+	if joinDocs {
+		b.WriteString(` JOIN kb_documents d ON d.document_id = v.document_id`)
+	}
+	if f.needsChunkJoin() {
+		b.WriteString(` JOIN kb_chunks c ON c.chunk_id = v.chunk_id`)
+	}
 
 	if opts.PathPrefix != "" {
-		b.WriteString(` JOIN kb_documents d ON d.document_id = v.document_id`)
 		where = append(where, `d.path LIKE ? ESCAPE '\'`)
 		args = append(args, escapeLikePrefix(opts.PathPrefix)+"%")
 	}
@@ -744,6 +770,10 @@ func (vi *SQLiteVectorIndex) buildScanQuery(opts VectorSearchOptions) (string, [
 		}
 		where = append(where, `v.source_id IN (`+strings.Join(placeholders, ",")+`)`)
 	}
+
+	conds, fargs := f.conditions()
+	where = append(where, conds...)
+	args = append(args, fargs...)
 
 	if len(where) > 0 {
 		b.WriteString(" WHERE ")
@@ -765,7 +795,7 @@ func (vi *SQLiteVectorIndex) enrich(ctx context.Context, ranked []candidate) ([]
 	rows, err := vi.db.QueryContext(ctx, `
 		SELECT v.chunk_id, v.document_id, v.source_id,
 		       COALESCE(c.chunk_index, 0), COALESCE(c.content, ''),
-		       COALESCE(d.path, ''), COALESCE(d.title, ''), COALESCE(d.mime_type, '')
+		       COALESCE(d.path, ''), COALESCE(d.title, ''), COALESCE(d.mime_type, ''),`+passageColumnsSQL+`
 		FROM kb_vectors v
 		LEFT JOIN kb_chunks c ON c.chunk_id = v.chunk_id
 		LEFT JOIN kb_documents d ON d.document_id = v.document_id
@@ -781,11 +811,13 @@ func (vi *SQLiteVectorIndex) enrich(ctx context.Context, ranked []candidate) ([]
 		var (
 			r                  VectorSearchResult
 			sourceID, mimeType string
+			pos                passageColumns
 		)
-		if err := rows.Scan(&r.ID, &r.DocumentID, &sourceID,
-			&r.ChunkIndex, &r.Content, &r.Path, &r.Title, &mimeType); err != nil {
+		if err := rows.Scan(append([]any{&r.ID, &r.DocumentID, &sourceID,
+			&r.ChunkIndex, &r.Content, &r.Path, &r.Title, &mimeType}, pos.targets()...)...); err != nil {
 			return nil, fmt.Errorf("scan enriched row: %w", err)
 		}
+		pos.apply(&r.Passage)
 		r.Metadata = map[string]string{}
 		if sourceID != "" {
 			r.Metadata["source_id"] = sourceID

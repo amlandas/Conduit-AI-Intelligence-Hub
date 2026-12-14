@@ -178,6 +178,73 @@ conduit kb migrate
 
 This requires an embedding provider and fails when `embed.provider` is `none`.
 
+### Chat sources and recall
+
+A chat source is a folder of chat logs that Conduit reads turn by turn, word
+for word. Nothing is summarised on the way in.
+
+```bash
+conduit kb add ~/chat-exports --chat --name chats
+conduit kb sync
+conduit kb recall "which file had the refund rounding bug"
+conduit kb recall "staging proxy port" --since 2026-11-01 --until 2026-11-30
+conduit kb recall "Priya" --thread <document_id> --context 1 --json
+```
+
+A chat source reads:
+
+| File | Read as |
+|---|---|
+| Claude Code session logs (`.jsonl`) | One conversation per file |
+| Other JSONL logs with a `role` and a `content` on each line | One conversation per file |
+| Markdown transcripts whose lines start with `User:` and `Assistant:` (or `**Turn N - user:**`) | One conversation per file |
+| Any other Markdown file | An ordinary document |
+| A `.jsonl` file no reader recognises | Skipped; `kb sync` names it and says why |
+
+What is kept: every user and assistant message in full; each tool call as one
+line (the tool name and its main input, such as a file path or a command); the
+first 500 characters of each tool result, then a marker with the length that
+was cut (`kb.chat.tool_results`: `head`, `full` or `none`). Hidden reasoning
+blocks are dropped. A line the reader cannot parse is skipped and counted.
+
+Each turn is stored with a header line, for example `[455] user · 2026-11-03
+14:08:00 UTC`, so a keyword search can match a turn number or a speaker. Hits
+print where they sit and when:
+
+```
+**Team thread Nov 2026** (score: 0.0328)
+Path: /Users/you/chat-exports/team-thread.jsonl
+document_id: doc_1a2b3c4d5e6f7a8b
+passage_id: chunk_0123456789abcdef
+position: passage 228 of 301, turns 454-458
+date: 2026-11-03 14:06 to 14:14 UTC
+```
+
+To read what came before and after a hit:
+
+```bash
+conduit kb passages --id chunk_0123456789abcdef --before 2 --after 2
+conduit kb passages --doc doc_1a2b3c4d5e6f7a8b --turns 300-320
+conduit kb passages --doc doc_1a2b3c4d5e6f7a8b --start 40 --count 10
+```
+
+Chat sources are opt-in, and their text is never sent to the knowledge graph
+or to any cloud provider.
+
+### Keeping sources fresh
+
+New sources are kept fresh on use: when an AI tool calls Conduit, the MCP
+server checks auto sources for changed files in the background, at most once a
+minute (`kb.sync_interval`). It reads only files whose size or modified time
+changed, and re-embeds only passages whose text changed, so a long chat that
+grows by one turn costs one or two passages. The tool call never waits for it.
+
+```bash
+conduit kb add ./notes --sync manual     # only `conduit kb sync` updates it
+conduit kb set-sync "Project Docs" auto  # sources added before phase 1 are manual
+conduit kb list                          # the SYNC column shows each mode
+```
+
 ---
 
 ## Searching
@@ -381,7 +448,7 @@ To point a client at a specific knowledge base, add `--db`:
 
 ### What the AI can do
 
-Seven tools:
+Nine tools:
 
 | Tool | What it does |
 |---|---|
@@ -392,6 +459,8 @@ Seven tools:
 | `kb_get_document` | Full content of one document, by `document_id` (printed on every search hit) or by path. |
 | `kb_stats` | Source, document and chunk counts; search capability status. |
 | `kag_query` | Entities and relationships from the knowledge graph (if enabled). |
+| `kb_recall` | Search past conversations (chat sources only). Returns the exact turns with speaker, turn numbers and date. |
+| `kb_get_passages` | Read stored passages around a hit, a range of turns, or a page of a long document, without loading the whole file. |
 
 You rarely need to name these — a well-behaved client picks the right one. If
 your assistant is struggling to find something you know is indexed, asking it
@@ -763,6 +832,9 @@ Global flags, available on every command:
 | `conduit kb remove` | Remove a source |
 | `conduit kb sync` | Index new and changed documents |
 | `conduit kb search` | Search |
+| `conduit kb recall` | Search past conversations (chat sources) |
+| `conduit kb passages` | Read passages around a hit, by turns, or by position |
+| `conduit kb set-sync` | Set a source to `auto` or `manual` |
 | `conduit kb stats` | Statistics |
 | `conduit kb migrate` | Backfill vectors for already-indexed documents |
 | `conduit kb kag-*` | Knowledge graph operations (opt-in) |

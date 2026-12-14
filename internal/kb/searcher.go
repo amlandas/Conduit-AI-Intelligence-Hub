@@ -30,13 +30,85 @@ func NewSearcher(db *sql.DB) *Searcher {
 
 // SearchOptions configures search behavior.
 type SearchOptions struct {
-	Limit      int      // Max results (default 10)
-	Offset     int      // Pagination offset
-	SourceIDs  []string // Filter by source IDs
-	MimeTypes  []string // Filter by MIME types
-	MinScore   float64  // Minimum BM25 score threshold
-	Highlight  bool     // Include highlighted snippets
-	ContextLen int      // Characters of context around matches
+	Limit     int      // Max results (default 10)
+	Offset    int      // Pagination offset
+	SourceIDs []string // Filter by source IDs
+	MimeTypes []string // Filter by MIME types
+	MinScore  float64  // Minimum BM25 score threshold
+
+	// Highlight and ContextLen are kept for API compatibility and do nothing.
+	// Phase 1 (B4): a hit's Snippet is always the WHOLE passage. The old
+	// snippet kept 150 characters either side of the first matching word, so a
+	// detail further along the passage -- the file name at character 838 of
+	// 987, in the v2 audit -- never reached the caller. Trimming a response to
+	// size is now the handover pipeline's job, which marks every cut.
+	Highlight  bool
+	ContextLen int
+
+	// Phase 1 filters (kb_recall); see SearchFilter.
+	DocumentIDs []string
+	Kind        string
+	Since       time.Time
+	Until       time.Time
+}
+
+// filterArgs is the shared filter shape the lexical and vector paths push
+// into SQL.
+type filterArgs struct {
+	SourceIDs   []string
+	MimeTypes   []string
+	DocumentIDs []string
+	Kind        string
+	Since       time.Time
+	Until       time.Time
+}
+
+func (o SearchOptions) filter() filterArgs {
+	return filterArgs{o.SourceIDs, o.MimeTypes, o.DocumentIDs, o.Kind, o.Since, o.Until}
+}
+
+// conditions renders the filter as SQL conditions over kb_documents d and
+// kb_chunks c.
+func (f filterArgs) conditions() ([]string, []any) {
+	var conds []string
+	var args []any
+	in := func(col string, vals []string) {
+		if len(vals) == 0 {
+			return
+		}
+		conds = append(conds, col+" IN ("+strings.TrimSuffix(strings.Repeat("?,", len(vals)), ",")+")")
+		for _, v := range vals {
+			args = append(args, v)
+		}
+	}
+	in("d.source_id", f.SourceIDs)
+	in("d.mime_type", f.MimeTypes)
+	in("d.document_id", f.DocumentIDs)
+	if f.Kind != "" {
+		conds = append(conds, "COALESCE(d.kind, 'document') = ?")
+		args = append(args, f.Kind)
+	}
+	// Time filters apply to passages that have a time (conversation turns).
+	// A passage overlaps [Since, Until] when it ends at or after Since and
+	// starts at or before Until.
+	if !f.Since.IsZero() {
+		conds = append(conds, "c.ts_end >= ?")
+		args = append(args, FormatChatTime(f.Since))
+	}
+	if !f.Until.IsZero() {
+		conds = append(conds, "c.ts_start <= ?")
+		args = append(args, FormatChatTime(f.Until))
+	}
+	return conds, args
+}
+
+// needsChunkJoin reports whether the filter reads kb_chunks columns.
+func (f filterArgs) needsChunkJoin() bool { return !f.Since.IsZero() || !f.Until.IsZero() }
+
+// active reports whether any filter is set.
+func (f filterArgs) active() bool {
+	return len(f.SourceIDs) > 0 || len(f.MimeTypes) > 0 || len(f.DocumentIDs) > 0 ||
+		f.Kind != "" || !f.Since.IsZero() || !f.Until.IsZero()
 }
 
 // Search performs a full-text search over user-supplied text.
@@ -55,7 +127,7 @@ func (s *Searcher) Search(ctx context.Context, query string, opts SearchOptions)
 // echoed back in the result; it may differ from ftsQuery.
 //
 // An empty expression matches nothing. It is reported as zero results rather
-// than an error: `MATCH ''` is an FTS5 syntax error, and a query that sanitizes
+// than an error: `MATCH ”` is an FTS5 syntax error, and a query that sanitizes
 // away to nothing is a user typing punctuation, not a fault.
 func (s *Searcher) SearchExpr(ctx context.Context, ftsQuery, displayQuery string, opts SearchOptions) (*SearchResult, error) {
 	start := time.Now()
@@ -91,21 +163,18 @@ func (s *Searcher) SearchExpr(ctx context.Context, ftsQuery, displayQuery string
 		var score float64
 		var metadata string
 
-		if err := rows.Scan(
+		var pos passageColumns
+		if err := rows.Scan(append([]any{
 			&hit.DocumentID, &hit.ChunkID, &hit.Path, &hit.Title,
 			&hit.Snippet, &score, &metadata,
-		); err != nil {
+		}, pos.targets()...)...); err != nil {
 			s.logger.Warn().Err(err).Msg("scan search result")
 			continue
 		}
 
 		hit.Score = score
 		json.Unmarshal([]byte(metadata), &hit.Metadata)
-
-		// Generate snippet if highlighting is enabled
-		if opts.Highlight {
-			hit.Snippet = s.highlightSnippet(hit.Snippet, displayQuery, opts.ContextLen)
-		}
+		pos.apply(&hit)
 
 		hits = append(hits, hit)
 	}
@@ -359,6 +428,49 @@ func ftsPrefixable(term string) bool {
 	return false
 }
 
+// passageColumnsSQL selects where a passage sits and when it is from. Every
+// search path reads the same columns so every hit carries the same fields.
+// It needs kb_chunks as c and kb_documents as d.
+const passageColumnsSQL = `
+			c.chunk_index,
+			COALESCE(d.chunk_count, 0),
+			COALESCE(d.kind, 'document'),
+			COALESCE(d.mime_type, ''),
+			COALESCE(c.turn_start, 0),
+			COALESCE(c.turn_end, 0),
+			COALESCE(c.turn_part, 0),
+			COALESCE(c.ts_start, ''),
+			COALESCE(c.ts_end, ''),
+			COALESCE(d.modified_at, ''),
+			COALESCE(c.start_char, 0),
+			COALESCE(c.end_char, 0)`
+
+// passageColumns receives passageColumnsSQL.
+type passageColumns struct {
+	index, total                 int
+	kind, mime                   string
+	turnStart, turnEnd, turnPart int
+	tsStart, tsEnd, modified     string
+	startChar, endChar           int
+}
+
+func (p *passageColumns) targets() []any {
+	return []any{&p.index, &p.total, &p.kind, &p.mime, &p.turnStart, &p.turnEnd, &p.turnPart,
+		&p.tsStart, &p.tsEnd, &p.modified, &p.startChar, &p.endChar}
+}
+
+func (p *passageColumns) apply(h *SearchHit) {
+	h.ChunkIndex = p.index
+	h.ChunkTotal = p.total
+	h.Kind = p.kind
+	h.MimeType = p.mime
+	h.TurnStart, h.TurnEnd, h.TurnPart = p.turnStart, p.turnEnd, p.turnPart
+	h.TsStart = ParseStoredTime(p.tsStart)
+	h.TsEnd = ParseStoredTime(p.tsEnd)
+	h.ModifiedAt = parseModTime(p.modified)
+	h.StartChar, h.EndChar = p.startChar, p.endChar
+}
+
 // buildSearchSQL constructs the search query with filters.
 func (s *Searcher) buildSearchSQL(ftsQuery string, opts SearchOptions) (string, []interface{}) {
 	var args []interface{}
@@ -370,34 +482,20 @@ func (s *Searcher) buildSearchSQL(ftsQuery string, opts SearchOptions) (string, 
 			f.chunk_id,
 			f.path,
 			f.title,
-			f.content as snippet,
+			c.content as snippet,
 			bm25(kb_fts, 1.0, 0.75, 0.5) as score,
-			COALESCE(c.metadata, '{}') as metadata
+			COALESCE(c.metadata, '{}') as metadata,` + passageColumnsSQL + `
 		FROM kb_fts f
 		JOIN kb_chunks c ON f.chunk_id = c.chunk_id
 		JOIN kb_documents d ON f.document_id = d.document_id
 		WHERE kb_fts MATCH ?
 	`
 
-	// Add source filter
-	if len(opts.SourceIDs) > 0 {
-		placeholders := make([]string, len(opts.SourceIDs))
-		for i, sid := range opts.SourceIDs {
-			placeholders[i] = "?"
-			args = append(args, sid)
-		}
-		sql += fmt.Sprintf(" AND d.source_id IN (%s)", strings.Join(placeholders, ","))
+	conds, fargs := opts.filter().conditions()
+	for _, c := range conds {
+		sql += " AND " + c
 	}
-
-	// Add MIME type filter
-	if len(opts.MimeTypes) > 0 {
-		placeholders := make([]string, len(opts.MimeTypes))
-		for i, mt := range opts.MimeTypes {
-			placeholders[i] = "?"
-			args = append(args, mt)
-		}
-		sql += fmt.Sprintf(" AND d.mime_type IN (%s)", strings.Join(placeholders, ","))
-	}
+	args = append(args, fargs...)
 
 	// Add score threshold
 	if opts.MinScore > 0 {
@@ -420,104 +518,27 @@ func (s *Searcher) countResults(ctx context.Context, ftsQuery string, opts Searc
 	var args []interface{}
 	args = append(args, ftsQuery)
 
+	f := opts.filter()
 	sql := `
 		SELECT COUNT(*)
 		FROM kb_fts f
-		JOIN kb_documents d ON f.document_id = d.document_id
+		JOIN kb_documents d ON f.document_id = d.document_id`
+	if f.needsChunkJoin() {
+		sql += `
+		JOIN kb_chunks c ON f.chunk_id = c.chunk_id`
+	}
+	sql += `
 		WHERE kb_fts MATCH ?
 	`
-
-	if len(opts.SourceIDs) > 0 {
-		placeholders := make([]string, len(opts.SourceIDs))
-		for i, sid := range opts.SourceIDs {
-			placeholders[i] = "?"
-			args = append(args, sid)
-		}
-		sql += fmt.Sprintf(" AND d.source_id IN (%s)", strings.Join(placeholders, ","))
+	conds, fargs := f.conditions()
+	for _, c := range conds {
+		sql += " AND " + c
 	}
-
-	if len(opts.MimeTypes) > 0 {
-		placeholders := make([]string, len(opts.MimeTypes))
-		for i, mt := range opts.MimeTypes {
-			placeholders[i] = "?"
-			args = append(args, mt)
-		}
-		sql += fmt.Sprintf(" AND d.mime_type IN (%s)", strings.Join(placeholders, ","))
-	}
+	args = append(args, fargs...)
 
 	var count int
 	s.db.QueryRowContext(ctx, sql, args...).Scan(&count)
 	return count
-}
-
-// highlightSnippet creates a highlighted snippet around matching terms.
-func (s *Searcher) highlightSnippet(content, query string, contextLen int) string {
-	terms := strings.Fields(strings.ToLower(query))
-	if len(terms) == 0 {
-		return truncateWithContext(content, 0, contextLen*2)
-	}
-
-	contentLower := strings.ToLower(content)
-	bestPos := -1
-	bestTerm := ""
-
-	// Find first occurrence of any term
-	for _, term := range terms {
-		pos := strings.Index(contentLower, term)
-		if pos >= 0 && (bestPos < 0 || pos < bestPos) {
-			bestPos = pos
-			bestTerm = term
-		}
-	}
-
-	if bestPos < 0 {
-		return truncateWithContext(content, 0, contextLen*2)
-	}
-
-	// Extract context around match
-	start := bestPos - contextLen
-	if start < 0 {
-		start = 0
-	}
-	end := bestPos + len(bestTerm) + contextLen
-	if end > len(content) {
-		end = len(content)
-	}
-
-	snippet := content[start:end]
-
-	// Add ellipsis if truncated
-	if start > 0 {
-		snippet = "..." + snippet
-	}
-	if end < len(content) {
-		snippet = snippet + "..."
-	}
-
-	return snippet
-}
-
-// truncateWithContext truncates content to a maximum length.
-func truncateWithContext(content string, start, maxLen int) string {
-	if start >= len(content) {
-		return ""
-	}
-
-	end := start + maxLen
-	if end > len(content) {
-		end = len(content)
-	}
-
-	snippet := content[start:end]
-
-	if start > 0 {
-		snippet = "..." + snippet
-	}
-	if end < len(content) {
-		snippet = snippet + "..."
-	}
-
-	return snippet
 }
 
 // SearchByPath searches for documents by path prefix.

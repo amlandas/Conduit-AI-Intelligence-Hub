@@ -52,7 +52,13 @@ type SemanticSearchOptions struct {
 	SourceIDs  []string // Filter by source IDs
 	MimeTypes  []string // Filter by MIME types (fetched from metadata)
 	MinScore   float64  // Minimum similarity score threshold (0-1)
-	ContextLen int      // Characters of context for snippets
+	ContextLen int      // Unused since phase 1: hits carry the whole passage (B3)
+
+	// Phase 1 filters (kb_recall), pushed into the vector scan.
+	DocumentIDs []string
+	Kind        string
+	Since       time.Time
+	Until       time.Time
 }
 
 // SemanticSearchResult contains semantic search results.
@@ -74,6 +80,25 @@ type SemanticSearchHit struct {
 	Score      float64           `json:"score"`      // Similarity score (0-1)
 	Confidence string            `json:"confidence"` // "high", "medium", "low"
 	Metadata   map[string]string `json:"metadata,omitempty"`
+
+	// passage holds the phase 1 position and time fields; ToSearchHit copies
+	// them. Unexported so the JSON shape of a raw semantic hit is unchanged.
+	passage SearchHit
+}
+
+// ToSearchHit converts a semantic hit to the common hit shape, position and
+// time fields included.
+func (h SemanticSearchHit) ToSearchHit() SearchHit {
+	out := h.passage
+	out.DocumentID = h.DocumentID
+	out.ChunkID = h.ChunkID
+	out.Path = h.Path
+	out.Title = h.Title
+	out.Snippet = h.Snippet
+	out.Score = h.Score
+	out.Metadata = h.Metadata
+	out.ChunkIndex = h.ChunkIndex
+	return out
 }
 
 // Search performs a semantic search using the query text.
@@ -99,10 +124,15 @@ func (ss *SemanticSearcher) Search(ctx context.Context, query string, opts Seman
 
 	// Search vector store
 	vectorOpts := VectorSearchOptions{
-		Limit:     opts.Limit * 2, // Fetch more to filter
-		Offset:    opts.Offset,
-		SourceIDs: opts.SourceIDs,
-		MinScore:  opts.MinScore,
+		Limit:       opts.Limit * 2, // Fetch more to filter
+		Offset:      opts.Offset,
+		SourceIDs:   opts.SourceIDs,
+		MinScore:    opts.MinScore,
+		MimeTypes:   opts.MimeTypes,
+		DocumentIDs: opts.DocumentIDs,
+		Kind:        opts.Kind,
+		Since:       opts.Since,
+		Until:       opts.Until,
 	}
 
 	vectorResults, err := ss.vectors.Search(ctx, queryEmbedding, vectorOpts)
@@ -127,10 +157,14 @@ func (ss *SemanticSearcher) Search(ctx context.Context, query string, opts Seman
 			ChunkIndex: vr.ChunkIndex,
 			Path:       vr.Path,
 			Title:      vr.Title,
-			Snippet:    ss.createSnippet(vr.Content, opts.ContextLen),
+			// The whole passage (B3). The old snippet kept the first ~300
+			// characters, so a detail late in a passage was invisible to the
+			// caller even when the passage ranked first.
+			Snippet:    vr.Content,
 			Score:      float64(vr.Score),
 			Confidence: ss.scoreToConfidence(vr.Score),
 			Metadata:   vr.Metadata,
+			passage:    vr.Passage,
 		}
 
 		hits = append(hits, hit)

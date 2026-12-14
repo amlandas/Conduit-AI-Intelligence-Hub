@@ -197,11 +197,30 @@ type KBConfig struct {
 	ChunkOverlap  int           `mapstructure:"chunk_overlap"`
 	WatchDebounce time.Duration `mapstructure:"watch_debounce"`
 
+	// SyncInterval is how often, at most, the MCP server checks sources whose
+	// sync mode is auto for changed files ("sync on use", phase 1). 0 checks
+	// on every tool call; a negative value turns sync on use off. The check
+	// never makes a tool call wait.
+	SyncInterval time.Duration `mapstructure:"sync_interval"`
+
+	// Chat configures chat sources (`conduit kb add --chat`).
+	Chat ChatConfig `mapstructure:"chat"`
+
 	// RAG (Retrieval-Augmented Generation) settings
 	RAG RAGConfig `mapstructure:"rag"`
 
 	// KAG (Knowledge-Augmented Generation) settings
 	KAG KAGConfig `mapstructure:"kag"`
+}
+
+// ChatConfig configures how chat logs are read.
+type ChatConfig struct {
+	// ToolResults is how much of a tool result (file contents, command
+	// output) a chat passage keeps: "head" (default, the first 500
+	// characters plus a marker naming the cut length), "full" or "none".
+	// Tool results are bulky, repeat files already on disk, and are where
+	// secrets tend to sit.
+	ToolResults string `mapstructure:"tool_results"`
 }
 
 // KAGConfig holds Knowledge-Augmented Generation configuration.
@@ -362,6 +381,8 @@ func DefaultConfig() *Config {
 			ChunkSize:     1000,
 			ChunkOverlap:  100,
 			WatchDebounce: 500 * time.Millisecond,
+			SyncInterval:  60 * time.Second,
+			Chat:          ChatConfig{ToolResults: "head"},
 			RAG: RAGConfig{
 				MinScore:     0.0, // No filtering - return all results, let the client decide
 				RecallMode:   "balanced",

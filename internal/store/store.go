@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -17,12 +18,26 @@ var migrationsFS embed.FS
 // Store provides database operations for Conduit.
 type Store struct {
 	db *sql.DB
+
+	// maxVersion caps migrations; always latestVersion outside upgrade tests.
+	maxVersion int
 }
 
 // New creates a new Store with the given database path.
 func New(dbPath string) (*Store, error) {
-	// Open database with WAL mode for better concurrency
-	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_foreign_keys=ON&_busy_timeout=5000")
+	return newWithMaxVersion(dbPath, latestVersion)
+}
+
+func newWithMaxVersion(dbPath string, maxVersion int) (*Store, error) {
+	// Open database with WAL mode for better concurrency.
+	//
+	// _txlock=immediate (phase 1): every transaction takes the write lock when
+	// it begins rather than at its first write. Indexing reads what is stored
+	// and then rewrites it; with deferred transactions two processes could
+	// both read the old state and both write, storing a passage twice. With
+	// immediate ones the second waits (busy timeout) and then reads the first
+	// one's result. Readers are unaffected: plain queries take no write lock.
+	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_foreign_keys=ON&_busy_timeout=5000&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
@@ -38,7 +53,7 @@ func New(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
 
-	store := &Store{db: db}
+	store := &Store{db: db, maxVersion: maxVersion}
 
 	// Run migrations
 	if err := store.migrate(); err != nil {
@@ -115,13 +130,85 @@ func (s *Store) migrate() error {
 	}
 
 	// Run migration 006 for the embedding-model identity stamp (WP-4.3)
-	if currentVersion < 6 {
+	if currentVersion < 6 && s.maxVersion >= 6 {
 		if err := s.runMigration006(); err != nil {
 			return fmt.Errorf("run migration 006: %w", err)
 		}
 	}
 
+	// Run migration 007 for phase 1: chats, turns and times
+	if currentVersion < 7 && s.maxVersion >= 7 {
+		if err := s.runMigration007(); err != nil {
+			return fmt.Errorf("run migration 007: %w", err)
+		}
+	}
+
 	return nil
+}
+
+// latestVersion is the schema version this build creates.
+const latestVersion = 7
+
+// runMigration007 adds the phase 1 columns: a source profile, document kind,
+// origin and time range, and turn ranges and times on passages.
+//
+// It only ADDS columns, each nullable or with a constant default, so an
+// existing knowledge base upgrades in place with no re-index: SQLite fills a
+// constant default into existing rows without rewriting them. Old rows read as
+// profile "documents" and kind "document", which is exactly what they are.
+//
+// The rule for every later migration is the same: add, never rename or drop
+// (phase 1 design, forward compatibility).
+func (s *Store) runMigration007() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmts := []string{
+		`ALTER TABLE kb_sources ADD COLUMN profile TEXT DEFAULT 'documents'`,
+		`ALTER TABLE kb_documents ADD COLUMN kind TEXT DEFAULT 'document'`,
+		`ALTER TABLE kb_documents ADD COLUMN origin TEXT`,
+		`ALTER TABLE kb_documents ADD COLUMN started_at TEXT`,
+		`ALTER TABLE kb_documents ADD COLUMN ended_at TEXT`,
+		`ALTER TABLE kb_documents ADD COLUMN turn_count INTEGER`,
+		`ALTER TABLE kb_chunks ADD COLUMN turn_start INTEGER`,
+		`ALTER TABLE kb_chunks ADD COLUMN turn_end INTEGER`,
+		`ALTER TABLE kb_chunks ADD COLUMN ts_start TEXT`,
+		`ALTER TABLE kb_chunks ADD COLUMN ts_end TEXT`,
+		`ALTER TABLE kb_chunks ADD COLUMN turn_part INTEGER`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_doc_index ON kb_chunks(document_id, chunk_index)`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_doc_turn ON kb_chunks(document_id, turn_start)`,
+		`CREATE INDEX IF NOT EXISTS idx_documents_kind ON kb_documents(kind)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			// A column that already exists means a previous run got this far
+			// on a database that was then rolled back by hand; tolerate it so
+			// the migration stays idempotent.
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return fmt.Errorf("%s: %w", stmt, err)
+			}
+		}
+	}
+
+	if _, err := tx.Exec("INSERT INTO migrations (version) VALUES (7)"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CreateLegacyForTest creates a database at dbPath migrated only up to
+// version max, the shape an older Conduit release left on disk. It exists so
+// upgrade tests can start from a real old schema instead of a hand-written
+// copy of one. Not for production use.
+func CreateLegacyForTest(dbPath string, max int) error {
+	st, err := newWithMaxVersion(dbPath, max)
+	if err != nil {
+		return err
+	}
+	return st.Close()
 }
 
 // runMigration001 creates the initial schema.

@@ -31,6 +31,7 @@ Examples:
   conduit kb list
   conduit kb sync
   conduit kb search "authentication"
+  conduit kb recall "what port did we pick for staging"
   conduit kb stats`,
 	}
 
@@ -41,6 +42,9 @@ Examples:
 	cmd.AddCommand(kbSyncCmd())
 	cmd.AddCommand(kbStatsCmd())
 	cmd.AddCommand(kbMigrateCmd())
+	cmd.AddCommand(kbRecallCmd())
+	cmd.AddCommand(kbPassagesCmd())
+	cmd.AddCommand(kbSetSyncCmd())
 	cmd.AddCommand(kbKagSyncCmd())
 	cmd.AddCommand(kbKagStatusCmd())
 	cmd.AddCommand(kbKagRetryCmd())
@@ -140,6 +144,7 @@ func kbAddCmd() *cobra.Command {
 	var excludes string
 	var syncMode string
 	var jsonOutput bool
+	var chat bool
 
 	cmd := &cobra.Command{
 		Use:   "add <path>",
@@ -149,10 +154,20 @@ func kbAddCmd() *cobra.Command {
 The folder will be scanned for matching files which are then indexed
 for full-text search. By default, common text and code files are indexed.
 
+With --chat the folder is a chat source: Claude Code session logs (.jsonl),
+generic role/content JSONL logs and Markdown transcripts are read turn by
+turn, word for word, and searched with 'conduit kb recall' or the kb_recall
+MCP tool. Chat sources are opt-in and never leave this machine.
+
+Sources are kept fresh on use by default (--sync auto): the MCP server
+re-checks changed files when an AI tool calls it. Use --sync manual to
+refresh only with 'conduit kb sync'.
+
 Examples:
   conduit kb add ./docs --name "Project Docs"
   conduit kb add /path/to/notes --patterns "*.md,*.txt"
-  conduit kb add ./src --excludes "node_modules,dist"`,
+  conduit kb add ./src --excludes "node_modules,dist"
+  conduit kb add ~/chat-exports --chat`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			sourcePath := args[0]
@@ -199,6 +214,9 @@ Examples:
 			}
 			if syncMode != "" {
 				req.SyncMode = syncMode
+			}
+			if chat {
+				req.Profile = kb.SourceProfileChat
 			}
 
 			svc, err := openKB()
@@ -252,8 +270,9 @@ Examples:
 	cmd.Flags().StringVar(&name, "name", "", "Display name for the source")
 	cmd.Flags().StringVar(&patterns, "patterns", "", "File patterns to index (comma-separated, e.g., '*.md,*.txt')")
 	cmd.Flags().StringVar(&excludes, "excludes", "", "Directories to exclude (comma-separated, e.g., 'node_modules,dist')")
-	cmd.Flags().StringVar(&syncMode, "sync", "manual", "Sync mode: manual or auto")
+	cmd.Flags().StringVar(&syncMode, "sync", kb.SyncModeAuto, "Sync mode: auto (refreshed when an AI tool calls Conduit) or manual")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output as JSON (for GUI consumption)")
+	cmd.Flags().BoolVar(&chat, "chat", false, "Index the folder's chat logs as conversations (Claude Code .jsonl, JSONL, Markdown transcripts)")
 
 	return cmd
 }
@@ -293,12 +312,21 @@ func kbListCmd() *cobra.Command {
 				return nil
 			}
 
-			fmt.Printf("%-20s %-40s %-10s\n", "NAME", "PATH", "DOCS")
+			// Phase 1 appends TYPE (documents or chat) and SYNC (auto or
+			// manual) after the v2 columns, so scripts reading the first three
+			// columns are unaffected.
+			fmt.Printf("%-20s %-40s %-10s %-10s %s\n", "NAME", "PATH", "DOCS", "TYPE", "SYNC")
 			for _, s := range list.Sources {
-				fmt.Printf("%-20s %-40s %-10v\n",
+				profile := s.Profile
+				if profile == "" {
+					profile = kb.SourceProfileDocuments
+				}
+				fmt.Printf("%-20s %-40s %-10v %-10s %s\n",
 					s.Name,
 					s.Path,
 					s.DocCount,
+					profile,
+					s.SyncMode,
 				)
 			}
 
@@ -616,6 +644,20 @@ Examples:
 	return cmd
 }
 
+// printChatSkips reports what a chat source looked at but could not read
+// (phase 1, B7): files no chat reader recognised, and unreadable lines.
+func printChatSkips(res *kb.SyncResult, indent string) {
+	if res == nil {
+		return
+	}
+	for _, sk := range res.Skipped {
+		fmt.Printf("%sskipped %s: %s\n", indent, sk.Path, sk.Message)
+	}
+	if res.SkippedLines > 0 {
+		fmt.Printf("%sskipped %d unreadable chat-log lines\n", indent, res.SkippedLines)
+	}
+}
+
 func kbSyncCmd() *cobra.Command {
 	var rebuildVectors bool
 
@@ -735,6 +777,7 @@ Examples:
 						fmt.Printf("    - %s: %s\n", errInfo["path"], errInfo["message"])
 					}
 				}
+				printChatSkips(syncResult, "  ")
 			} else {
 				// Sync all sources
 				if rebuildVectors {
@@ -814,6 +857,10 @@ Examples:
 					} else {
 						fmt.Printf("done (+%d/~%d/-%d)\n", added, updated, deleted)
 					}
+					for _, e := range syncResult.Errors {
+						fmt.Printf("    ! %s: %s\n", e.Path, e.Message)
+					}
+					printChatSkips(syncResult, "    ")
 				}
 
 				fmt.Println()

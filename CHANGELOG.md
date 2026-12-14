@@ -18,6 +18,70 @@ the search engine ignored, and path protections nothing enforced. Version 2's
 rule is that a feature is either verified end to end or it is deleted. A good
 deal of what follows is deletion.
 
+### Phase 1: keep details and recall (feature/phase1-recall)
+
+**Added**
+
+- Chat sources: `conduit kb add <folder> --chat` reads Claude Code `.jsonl`
+  session logs, generic role/content JSONL logs and Markdown transcripts turn
+  by turn, word for word. Unrecognised `.jsonl` files and unreadable lines are
+  reported by `kb sync`, never silently dropped.
+- Turn-aware passages: whole turns packed into passages of up to 1,000
+  characters with no overlap, each carrying turn numbers and times; a turn too
+  long for one passage is split into numbered parts.
+- `kb_recall` MCP tool and `conduit kb recall`: search past conversations
+  only, with thread and date filters and optional neighbouring passages.
+- `kb_get_passages` MCP tool and `conduit kb passages`: read around a hit, by
+  turn range, or page by position, without loading a whole file.
+- Sync on use: the MCP server refreshes auto sources when it starts and when a
+  tool is called (`kb.sync_interval`, default 60s), never making the call
+  wait. `conduit kb set-sync <source> auto|manual`.
+- Every hit prints `passage_id`, `position` and `date` lines under the v2
+  lines.
+- One exit path for passage text (the handover pipeline) with a size budget
+  (default 12,000 characters): lower-ranked hits are cut with a marker naming
+  what is left, or listed; the top three are never cut.
+- Schema migration 007: 11 nullable columns and 3 indexes; existing knowledge
+  bases upgrade in place with no re-index.
+
+**Changed**
+
+- `conduit kb add` now defaults to `--sync auto` (was `manual`).
+- `kb_get_document` returns documents over 20,000 characters a page at a time,
+  with a notice naming the `kb_get_passages` call that continues (one sentence
+  added to its description).
+- Re-indexing writes only passages whose text changed; unchanged passages keep
+  their IDs and vectors. Unchanged files are not read at all.
+- `conduit kb list` gains TYPE and SYNC columns.
+- Transactions now take SQLite's write lock when they begin
+  (`_txlock=immediate`), so two processes indexing the same file can never
+  store a passage twice.
+- Upgrading from v2: the first sync re-reads every file once (the stored
+  modified-time format gained nanoseconds) and re-indexes code files once
+  (the cleaner no longer strips their indentation). Later syncs read only
+  changed files.
+
+**Fixed**
+
+- `kb_search_with_context` ranked documents worst first and kept the worst
+  (v2 bug B1); a document's score is now its best passage's (B2).
+- Hits showed only the first 200-300 characters of a passage, or 150 either
+  side of the first match, hiding details later in it (B3, B4). Hits are now
+  the whole passage.
+- The prompt-ready tool deleted lines it took for boilerplate, such as a line
+  holding only a number, from all text (B5). It now filters PDF text only.
+- Merged excerpts glued distant passages together (B6); only neighbours merge.
+- `.jsonl` files were skipped with no message (B7).
+- `kb_get_document` had no size limit (B8).
+- "watch" sync mode watched nothing (B9).
+- Any change to a file re-embedded the whole file (B10).
+- The content cleaner stripped indentation from code (B11).
+- CLI search lacked the MCP fallback ladder (B12, #100).
+- Dates were stored but never shown (B13).
+- With the knowledge graph on, chat text would have been queued for entity
+  extraction, including to a cloud model (B14). Conversations are never
+  queued or selected by `kag-sync`.
+
 ### Added
 
 **Retrieval**

@@ -143,14 +143,12 @@ Examples:
 			// Count total chunks to process FIRST (before opening cursor)
 			ctx := cmd.Context()
 			var totalChunks int
+			// Chat passages are never selected (phase 1, B14): the queries
+			// come from kb so the fence cannot drift from the indexer's.
 			if force {
-				db.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM kb_chunks").Scan(&totalChunks)
+				db.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM ("+kb.KAGAllChunksSQL+")").Scan(&totalChunks)
 			} else {
-				db.DB().QueryRowContext(ctx, `
-					SELECT COUNT(*) FROM kb_chunks c
-					LEFT JOIN kb_extraction_status s ON c.chunk_id = s.chunk_id
-					WHERE s.status IS NULL OR s.status = 'error'
-				`).Scan(&totalChunks)
+				db.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM ("+kb.KAGPendingChunksSQL+")").Scan(&totalChunks)
 			}
 
 			if totalChunks == 0 {
@@ -163,21 +161,9 @@ Examples:
 			// Now query the actual chunks to process (include title to avoid nested queries)
 			var query string
 			if force {
-				query = `
-					SELECT c.chunk_id, c.document_id, c.content, COALESCE(d.title, '')
-					FROM kb_chunks c
-					LEFT JOIN kb_documents d ON c.document_id = d.document_id
-					ORDER BY c.chunk_id
-				`
+				query = kb.KAGAllChunksSQL + " ORDER BY c.chunk_id"
 			} else {
-				query = `
-					SELECT c.chunk_id, c.document_id, c.content, COALESCE(d.title, '')
-					FROM kb_chunks c
-					LEFT JOIN kb_extraction_status s ON c.chunk_id = s.chunk_id
-					LEFT JOIN kb_documents d ON c.document_id = d.document_id
-					WHERE s.status IS NULL OR s.status = 'error'
-					ORDER BY c.chunk_id
-				`
+				query = kb.KAGPendingChunksSQL + " ORDER BY c.chunk_id"
 			}
 
 			rows, err := db.DB().QueryContext(ctx, query)
@@ -578,8 +564,7 @@ Examples:
 						FROM kb_chunks c
 						LEFT JOIN kb_documents d ON c.document_id = d.document_id
 						LEFT JOIN kb_extraction_status s ON c.chunk_id = s.chunk_id
-						WHERE c.chunk_id = ? AND s.status = 'error'
-					`, cid).Scan(&chunk.ChunkID, &chunk.DocumentID, &chunk.Content, &chunk.Title, &chunk.Error)
+						WHERE c.chunk_id = ? AND s.status = 'error' AND `+kb.KAGExcludeConversations, cid).Scan(&chunk.ChunkID, &chunk.DocumentID, &chunk.Content, &chunk.Title, &chunk.Error)
 					if err == nil {
 						failedChunks = append(failedChunks, chunk)
 					}
@@ -591,8 +576,7 @@ Examples:
 					FROM kb_chunks c
 					JOIN kb_extraction_status s ON c.chunk_id = s.chunk_id
 					LEFT JOIN kb_documents d ON c.document_id = d.document_id
-					WHERE s.status = 'error'
-				`)
+					WHERE s.status = 'error' AND `+kb.KAGExcludeConversations)
 				if err != nil {
 					return fmt.Errorf("query failed chunks: %w", err)
 				}

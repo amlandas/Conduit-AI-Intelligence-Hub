@@ -92,6 +92,14 @@ layer, no socket, no daemon.
   reproduced exactly as the removed HTTP daemon produced them.
 - `pathsafety.go` enforces `policy.forbidden_paths` / `policy.warn_paths` on
   `kb add`, after symlink resolution.
+- **Phase 1:** `handover.go` is the ONE exit path for passage text. Every MCP
+  tool and the CLI's `kb recall` / `kb passages` build a `Handover` and call
+  `Deliver`, which runs the policy-filter hook (phase 3 plugs in here), the
+  size budget, and the handover-log hook (phase 2 plugs in here). Front ends
+  render with `RenderHit` / `RenderHandover` / `RenderContext` and never
+  format passage text themselves. `recall.go` holds kb_recall, passage reads,
+  and kb_get_document paging; `autosync.go` is sync on use (lock file plus
+  stamp in the data directory, no background process).
 
 ### `internal/kb`
 
@@ -217,7 +225,16 @@ Logging and metrics helpers (zerolog).
 
 ### `pkg/models` and `tests/`
 
-Shared types, plus `tests/integration` and `tests/scripts`.
+Shared types, plus `tests/integration`, `tests/scripts` and `tests/system`
+(the system and integration suite that drives the real binary; opt-in with
+`CONDUIT_SYSTEM=1`, grows each phase). `internal/testfix` generates the
+phase 1 test data (the 600-turn thread T600 and the Q7 questions).
+
+Phase 1 chat support lives in `internal/kb/chat.go` (readers, turn packer,
+`JoinPassages`). Passages of a conversation are contiguous slices of one
+transcript; their IDs are content hashes, so an ID always means the same text.
+`Indexer.IndexWith` writes only passages whose ID changed and deletes through
+one function, `deleteChunksInTx`.
 
 ---
 

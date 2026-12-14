@@ -23,6 +23,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 
 	"github.com/rs/zerolog"
 
@@ -56,7 +57,20 @@ type Service struct {
 	// vectors that predate stamping, so `conduit doctor` can say so.
 	stampAdopted bool
 
+	// handover is the one exit path for passage text (phase 1).
+	handover *pipeline
+
+	// syncDir holds the sync-on-use lock and stamp files.
+	syncDir string
+
 	logger zerolog.Logger
+}
+
+// OpenOptions are test and embedding seams for OpenWith.
+type OpenOptions struct {
+	// Embedder replaces the configured embedding provider. Tests use it to
+	// run the semantic path with no model and no network.
+	Embedder kb.Embedder
 }
 
 // Open opens the knowledge base described by cfg.
@@ -66,6 +80,11 @@ type Service struct {
 // constructed is not fatal: retrieval degrades to lexical-only and the reason
 // is recorded in EmbedInfo, which is what `conduit doctor` reports.
 func Open(cfg *config.Config) (*Service, error) {
+	return OpenWith(cfg, OpenOptions{})
+}
+
+// OpenWith is Open with seams.
+func OpenWith(cfg *config.Config, oo OpenOptions) (*Service, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("kbservice: nil config")
 	}
@@ -81,23 +100,33 @@ func Open(cfg *config.Config) (*Service, error) {
 	logger := observability.Logger("kbservice")
 
 	s := &Service{
-		cfg:    cfg,
-		store:  st,
-		db:     st.DB(),
-		logger: logger,
+		cfg:      cfg,
+		store:    st,
+		db:       st.DB(),
+		logger:   logger,
+		handover: newPipeline(),
+		syncDir:  cfg.DataDir,
 	}
 
 	s.source = kb.NewSourceManager(s.db)
 	s.source.SetMaxFileSize(cfg.KB.MaxFileSize)
+	s.source.SetChatOptions(kb.ChatReadOptions{ToolResults: cfg.KB.Chat.ToolResults})
 	s.searcher = kb.NewSearcher(s.db)
 	s.indexer = kb.NewIndexer(s.db)
 	s.graph = kb.NewGraphStore(s.db, cfg.KB.KAG.Enabled)
 
-	embedder, info, err := newEmbedder(cfg)
-	s.embedInfo = info
-	if err != nil {
-		logger.Warn().Err(err).Msg("embedding provider unavailable; retrieval is lexical-only")
+	var embedder kb.Embedder
+	var info EmbedderInfo
+	if oo.Embedder != nil {
+		embedder = oo.Embedder
+		info = EmbedderInfo{Provider: "injected", Model: embedder.Model(), Available: true}
+	} else {
+		embedder, info, err = newEmbedder(cfg)
+		if err != nil {
+			logger.Warn().Err(err).Msg("embedding provider unavailable; retrieval is lexical-only")
+		}
 	}
+	s.embedInfo = info
 	s.embedder = embedder
 
 	if embedder != nil {
@@ -149,6 +178,34 @@ func Open(cfg *config.Config) (*Service, error) {
 	}
 
 	return s, nil
+}
+
+// Attach builds a Service over an already open database and hybrid searcher,
+// with default configuration and no embedding provider of its own. It exists
+// for callers that built those collaborators themselves (the MCP server's
+// tests); Close on an attached service does not close the database.
+func Attach(db *sql.DB, hybrid *kb.HybridSearcher) *Service {
+	cfg := config.DefaultConfig()
+	dir, err := os.MkdirTemp("", "conduit-attach-")
+	if err != nil {
+		dir = os.TempDir()
+	}
+	s := &Service{
+		cfg:      cfg,
+		db:       db,
+		logger:   observability.Logger("kbservice"),
+		handover: newPipeline(),
+		syncDir:  dir,
+	}
+	s.source = kb.NewSourceManager(db)
+	s.searcher = kb.NewSearcher(db)
+	s.indexer = kb.NewIndexer(db)
+	s.graph = kb.NewGraphStore(db, false)
+	if hybrid == nil {
+		hybrid = kb.NewHybridSearcher(s.searcher, nil)
+	}
+	s.hybrid = hybrid
+	return s
 }
 
 // Close releases the database and any embedding resources.
@@ -265,6 +322,11 @@ func (s *Service) AddSourceWithWarnings(ctx context.Context, req kb.AddSourceReq
 		return nil, nil, err
 	}
 	return src, warnings, nil
+}
+
+// SetSyncMode sets a source's sync mode: auto (synced on use) or manual.
+func (s *Service) SetSyncMode(ctx context.Context, sourceID, mode string) error {
+	return s.source.SetSyncMode(ctx, sourceID, mode)
 }
 
 // RemoveResult is the response shape for a source removal.

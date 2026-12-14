@@ -181,7 +181,7 @@ no graph tables exist in the database until you turn it on. The default
 extraction provider is `pattern`: no LLM, no network. `kag_query` reports its
 state honestly rather than pretending an empty graph is a no-match.
 
-### The 7 MCP tools
+### The 9 MCP tools
 
 | Tool | What it does |
 |---|---|
@@ -192,6 +192,8 @@ state honestly rather than pretending an empty graph is a no-match.
 | `kb_get_document` | Fetch a full document by `document_id` (printed on every search hit) or by path. |
 | `kb_stats` | Source, document and chunk counts; search capability status. |
 | `kag_query` | Query the knowledge graph for entities and relationships. |
+| `kb_recall` | Search past conversations (chat sources added with `kb add --chat`). Exact turns with speaker, turn numbers and date. |
+| `kb_get_passages` | Read passages around a hit, a range of turns, or a page of a long document, without loading the whole file. |
 
 The server is built on the official MCP Go SDK and negotiates spec revision
 2026-07-28, falling back to legacy revisions for older clients.

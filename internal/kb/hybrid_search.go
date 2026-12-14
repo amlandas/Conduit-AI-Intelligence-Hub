@@ -151,6 +151,41 @@ const (
 type SearchFilter struct {
 	SourceIDs []string // Only these sources, when non-empty
 	MimeTypes []string // Only these MIME types, when non-empty
+
+	// Phase 1 filters, used by kb_recall. Every one is pushed into SQL on both
+	// the lexical and the vector side, so a filtered search ranks within the
+	// filtered set rather than filtering a global top-N afterwards.
+	DocumentIDs []string  // Only these documents, when non-empty
+	Kind        string    // "document" or "conversation"; empty means both
+	Since       time.Time // Only passages whose time range ends at or after this
+	Until       time.Time // Only passages whose time range starts at or before this
+}
+
+// lexicalOptions renders the filter for the FTS5 searcher.
+func (f SearchFilter) lexicalOptions(limit int) SearchOptions {
+	return SearchOptions{
+		Limit:       limit,
+		SourceIDs:   f.SourceIDs,
+		MimeTypes:   f.MimeTypes,
+		DocumentIDs: f.DocumentIDs,
+		Kind:        f.Kind,
+		Since:       f.Since,
+		Until:       f.Until,
+		Highlight:   true,
+	}
+}
+
+// semanticOptions renders the filter for the semantic searcher.
+func (f SearchFilter) semanticOptions(limit int) SemanticSearchOptions {
+	return SemanticSearchOptions{
+		Limit:       limit,
+		SourceIDs:   f.SourceIDs,
+		MimeTypes:   f.MimeTypes,
+		DocumentIDs: f.DocumentIDs,
+		Kind:        f.Kind,
+		Since:       f.Since,
+		Until:       f.Until,
+	}
 }
 
 // HybridSearchOptions configures one hybrid search.
@@ -531,12 +566,7 @@ func (hs *HybridSearcher) searchFusion(ctx context.Context, query string, opts H
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		ftsOpts := SearchOptions{
-			Limit:     candidateLimit,
-			SourceIDs: opts.Filter.SourceIDs,
-			MimeTypes: opts.Filter.MimeTypes,
-			Highlight: true,
-		}
+		ftsOpts := opts.Filter.lexicalOptions(candidateLimit)
 		result, err := hs.fts.Search(ctx, query, ftsOpts)
 		if err != nil {
 			ftsErr = err
@@ -550,11 +580,7 @@ func (hs *HybridSearcher) searchFusion(ctx context.Context, query string, opts H
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			semOpts := SemanticSearchOptions{
-				Limit:     candidateLimit,
-				SourceIDs: opts.Filter.SourceIDs,
-				MimeTypes: opts.Filter.MimeTypes,
-			}
+			semOpts := opts.Filter.semanticOptions(candidateLimit)
 			result, err := hs.semantic.Search(ctx, query, semOpts)
 			if err != nil {
 				semErr = err
@@ -563,15 +589,7 @@ func (hs *HybridSearcher) searchFusion(ctx context.Context, query string, opts H
 			}
 			// Convert SemanticSearchHit to SearchHit
 			for _, hit := range result.Results {
-				semanticHits = append(semanticHits, SearchHit{
-					DocumentID: hit.DocumentID,
-					ChunkID:    hit.ChunkID,
-					Path:       hit.Path,
-					Title:      hit.Title,
-					Snippet:    hit.Snippet,
-					Score:      hit.Score,
-					Metadata:   hit.Metadata,
-				})
+				semanticHits = append(semanticHits, hit.ToSearchHit())
 			}
 		}()
 	}
@@ -1148,12 +1166,7 @@ func (hs *HybridSearcher) singleStrategyResult(hits []SearchHit, totalHits int) 
 
 // searchFTSOnly performs FTS5-only search.
 func (hs *HybridSearcher) searchFTSOnly(ctx context.Context, query string, opts HybridSearchOptions) *HybridSearchResult {
-	ftsOpts := SearchOptions{
-		Limit:     opts.Limit,
-		SourceIDs: opts.Filter.SourceIDs,
-		MimeTypes: opts.Filter.MimeTypes,
-		Highlight: true,
-	}
+	ftsOpts := opts.Filter.lexicalOptions(opts.Limit)
 
 	result, err := hs.fts.Search(ctx, query, ftsOpts)
 	if err != nil {
@@ -1179,11 +1192,7 @@ func (hs *HybridSearcher) searchSemanticOnly(ctx context.Context, query string, 
 		return hs.searchFTSOnly(ctx, query, opts)
 	}
 
-	semOpts := SemanticSearchOptions{
-		Limit:     opts.Limit,
-		SourceIDs: opts.Filter.SourceIDs,
-		MimeTypes: opts.Filter.MimeTypes,
-	}
+	semOpts := opts.Filter.semanticOptions(opts.Limit)
 
 	result, err := hs.semantic.Search(ctx, query, semOpts)
 	if err != nil {
@@ -1213,15 +1222,7 @@ func (hs *HybridSearcher) searchSemanticOnly(ctx context.Context, query string, 
 	// Convert SemanticSearchHit to SearchHit
 	var hits []SearchHit
 	for _, hit := range result.Results {
-		hits = append(hits, SearchHit{
-			DocumentID: hit.DocumentID,
-			ChunkID:    hit.ChunkID,
-			Path:       hit.Path,
-			Title:      hit.Title,
-			Snippet:    hit.Snippet,
-			Score:      hit.Score,
-			Metadata:   hit.Metadata,
-		})
+		hits = append(hits, hit.ToSearchHit())
 	}
 
 	// Semantic-only goes through the same normalization as lexical-only, so
@@ -1369,12 +1370,7 @@ func (hs *HybridSearcher) searchRelaxed(ctx context.Context, query string, opts 
 
 	relaxedQuery := strings.Join(relaxedTerms, " OR ")
 
-	ftsOpts := SearchOptions{
-		Limit:     opts.Limit,
-		SourceIDs: opts.Filter.SourceIDs,
-		MimeTypes: opts.Filter.MimeTypes,
-		Highlight: true,
-	}
+	ftsOpts := opts.Filter.lexicalOptions(opts.Limit)
 
 	result, err := hs.fts.SearchExpr(ctx, relaxedQuery, query, ftsOpts)
 	if err != nil {
@@ -1416,12 +1412,7 @@ func (hs *HybridSearcher) searchPartial(ctx context.Context, query string, opts 
 			continue // Skip short words
 		}
 
-		ftsOpts := SearchOptions{
-			Limit:     5, // Small limit per word
-			SourceIDs: opts.Filter.SourceIDs,
-			MimeTypes: opts.Filter.MimeTypes,
-			Highlight: true,
-		}
+		ftsOpts := opts.Filter.lexicalOptions(5)
 
 		result, err := hs.fts.Search(ctx, clean, ftsOpts)
 		if err != nil {

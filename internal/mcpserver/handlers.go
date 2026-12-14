@@ -9,6 +9,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/simpleflo/conduit/internal/kb"
+	"github.com/simpleflo/conduit/internal/kbservice"
 	"github.com/simpleflo/conduit/internal/querylog"
 )
 
@@ -48,26 +49,6 @@ func recallMode(mode string) kb.RecallMode {
 	}
 }
 
-// formatHit renders a single search hit. kb_search and kb_lexical_search share
-// this so citation fields (title, score, path, document_id, snippet) are
-// identical.
-//
-// The document_id line exists because of issue #91: a client that had just run
-// kb_search had no way to fetch the full document. The result text showed a
-// title and a path, kb_get_document wanted an opaque internal ID, and the ID
-// appeared nowhere -- so Claude Code concluded "the document ID isn't the path"
-// and fell back to reading the file off disk, which clients without filesystem
-// access (Claude Desktop, ChatGPT) cannot do.
-//
-// The label is deliberately the exact argument name kb_get_document takes, so
-// the value can be copied across without a translation step. It sits directly
-// under Path so the rest of the block stays byte-for-byte what scripts and
-// tuned client prompts already parse.
-func formatHit(hit kb.SearchHit) string {
-	return fmt.Sprintf("**%s** (score: %.4f)\nPath: %s\ndocument_id: %s\n\n%s",
-		hit.Title, hit.Score, hit.Path, hit.DocumentID, hit.Snippet)
-}
-
 // degradedBanner renders the degraded-mode note for a hybrid result, or "" when
 // nothing failed.
 //
@@ -82,66 +63,43 @@ func formatHit(hit kb.SearchHit) string {
 // rather than a protocol-level error. An AI client can detect it by matching
 // "retrieval: degraded".
 func degradedBanner(res *kb.HybridSearchResult) string {
-	if res == nil || !res.DegradedMode {
-		return ""
-	}
-	reason := res.Note
-	if reason == "" {
-		reason = "A retrieval strategy was unavailable for this query."
-	}
-	return "retrieval: degraded\n\n" + reason + "\n\n" +
-		"The results below come from the remaining strategies and may be less complete than usual."
+	return kbservice.DegradedNote(res)
 }
 
 // toolSearch performs a search using the hybrid searcher.
+//
+// Phase 1: the handler no longer formats passage text. The library runs the
+// search, the handover pipeline applies the size budget, and RenderHandover
+// prints each hit in the phase 1 format (B3: whole passages, B13: dates).
 func (s *Server) toolSearch(ctx context.Context, _ *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, any, error) {
-	limit := args.Limit
-	if limit <= 0 {
-		limit = 10
-	}
-	if limit > 50 {
-		limit = 50 // Cap at max
-	}
-
-	opts := kb.HybridSearchOptions{
-		Limit:      limit,
-		Mode:       hybridMode(args.Mode),
-		RecallMode: recallMode(args.RecallMode),
-	}
-	if args.SourceID != "" {
-		opts.Filter.SourceIDs = []string{args.SourceID}
-	}
+	s.touch()
 
 	// Query-shape instrumentation: features only, never the query text.
 	// kb_search has no hop argument, so hop depth is recorded as 0 -- which is
 	// exactly the baseline the graph's evidence gate is measured against.
 	s.queryLog.Log(querylog.Shape(ToolSearch, args.Query, 0, s.graph.Enabled()))
 
-	// Use hybrid searcher with fallback for better results
-	result, err := s.hybrid.SearchWithFallback(ctx, args.Query, opts)
+	h, result, err := s.svc.SearchHits(ctx, kbservice.SearchHitsRequest{
+		Tool:       ToolSearch,
+		Query:      args.Query,
+		Limit:      args.Limit,
+		SourceID:   args.SourceID,
+		Mode:       hybridMode(args.Mode),
+		RecallMode: recallMode(args.RecallMode),
+	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("search: %w", err)
+		return nil, nil, err
 	}
 
-	// Format results as content blocks -- one block per hit -- behind a
-	// degraded-mode banner when a retrieval strategy failed outright.
-	var texts []string
-	if banner := degradedBanner(result); banner != "" {
-		texts = append(texts, banner)
-	}
-	for _, hit := range result.Results {
-		texts = append(texts, formatHit(hit))
-	}
-
-	if len(result.Results) == 0 {
+	texts := kbservice.RenderHandoverBlocks(h)
+	if len(h.Passages) == 0 {
 		noteText := "No results found for: " + args.Query
-		if result.Note != "" {
+		if result != nil && result.Note != "" {
 			noteText += "\n\n" + result.Note
 		}
 		noteText += s.indexGuidance(ctx)
 		texts = append(texts, noteText)
 	}
-
 	return textResult(texts...), nil, nil
 }
 
@@ -173,120 +131,106 @@ func (s *Server) indexGuidance(ctx context.Context) string {
 // emits, so an agent can iterate on keywords without the ranking shifting
 // underneath it.
 func (s *Server) toolLexicalSearch(ctx context.Context, _ *mcp.CallToolRequest, args lexicalSearchArgs) (*mcp.CallToolResult, any, error) {
-	limit := args.Limit
-	if limit <= 0 {
-		limit = 10
-	}
-	if limit > 50 {
-		limit = 50 // Cap at max, matching kb_search
-	}
-
-	opts := kb.SearchOptions{
-		Limit: limit,
-		// Highlight matches the FTS-only path inside HybridSearcher, so
-		// snippets look the same as kb_search with mode=fts5.
-		Highlight: true,
-	}
-	if args.SourceID != "" {
-		opts.SourceIDs = []string{args.SourceID}
-	}
-
-	result, err := s.searcher.Search(ctx, args.Query, opts)
+	s.touch()
+	h, _, err := s.svc.SearchHits(ctx, kbservice.SearchHitsRequest{
+		Tool:     ToolLexicalSearch,
+		Query:    args.Query,
+		Limit:    args.Limit,
+		SourceID: args.SourceID,
+		Lexical:  true,
+	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("lexical search: %w", err)
+		return nil, nil, err
 	}
-
-	var texts []string
-	for _, hit := range result.Results {
-		texts = append(texts, formatHit(hit))
-	}
-
-	if len(texts) == 0 {
+	texts := kbservice.RenderHandoverBlocks(h)
+	if len(h.Passages) == 0 {
 		texts = append(texts, "No results found for: "+args.Query+s.indexGuidance(ctx))
 	}
-
 	return textResult(texts...), nil, nil
 }
 
-// toolSearchWithContext performs a search and returns processed, prompt-ready results.
+// toolSearchWithContext performs a search and returns processed, prompt-ready
+// results: best documents first (B1, B2), each excerpt whole and with its own
+// position (B3, B6), chat text never filtered (B5).
 func (s *Server) toolSearchWithContext(ctx context.Context, _ *mcp.CallToolRequest, args searchWithContextArgs) (*mcp.CallToolResult, any, error) {
-	limit := args.Limit
-	if limit <= 0 {
-		limit = 5 // Default to 5 for processed results
-	}
-
-	opts := kb.HybridSearchOptions{
-		Limit:      limit * 3, // Fetch more to allow for merging
+	s.touch()
+	h, err := s.svc.ContextSearch(ctx, kbservice.ContextSearchRequest{
+		Query:      args.Query,
+		SourceID:   args.SourceID,
+		Limit:      args.Limit,
 		Mode:       hybridMode(args.Mode),
 		RecallMode: recallMode(args.RecallMode),
-	}
-	if args.SourceID != "" {
-		opts.Filter.SourceIDs = []string{args.SourceID}
-	}
-
-	// Use hybrid searcher with fallback
-	result, err := s.hybrid.SearchWithFallback(ctx, args.Query, opts)
+	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("search: %w", err)
+		return nil, nil, err
 	}
-
-	// Process results using the result processor
-	processor := kb.NewResultProcessor()
-	processed := processor.ProcessResults(result.Results)
-
-	// Limit to requested number of documents
-	if len(processed) > limit {
-		processed = processed[:limit]
-	}
-
-	banner := degradedBanner(result)
-
-	if len(processed) == 0 {
+	if len(h.Docs) == 0 {
 		text := "No relevant documents found for: " + args.Query
-		if banner != "" {
-			text = banner + "\n\n" + text
+		if len(h.Notes) > 0 {
+			text = strings.Join(h.Notes, "\n\n") + "\n\n" + text
 		}
 		text += s.indexGuidance(ctx)
 		return textResult(text), nil, nil
 	}
+	return textResult(kbservice.RenderContext(h)), nil, nil
+}
 
-	// Build a nicely formatted response
-	var sb strings.Builder
-	if banner != "" {
-		sb.WriteString(banner)
-		sb.WriteString("\n\n")
+// toolRecall searches past conversations (phase 1).
+func (s *Server) toolRecall(ctx context.Context, _ *mcp.CallToolRequest, args recallArgs) (*mcp.CallToolResult, any, error) {
+	s.touch()
+	s.queryLog.Log(querylog.Shape(ToolRecall, args.Query, 0, s.graph.Enabled()))
+	h, err := s.svc.Recall(ctx, kbservice.RecallRequest{
+		Query:      args.Query,
+		Limit:      args.Limit,
+		DocumentID: args.DocumentID,
+		Since:      args.Since,
+		Until:      args.Until,
+		Context:    args.Context,
+		MaxChars:   args.MaxChars,
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-	sb.WriteString("## Relevant Context\n\n")
-	sb.WriteString(fmt.Sprintf("*Found %d documents for: \"%s\"*\n\n", len(processed), args.Query))
-
-	for i, p := range processed {
-		sb.WriteString(fmt.Sprintf("### %d. %s\n", i+1, p.Title))
-		sb.WriteString(fmt.Sprintf("*Source: %s", p.Source.File))
-		if p.Source.Page > 0 {
-			sb.WriteString(fmt.Sprintf(" (page %d)", p.Source.Page))
-		}
-		if p.Source.Section != "" {
-			sb.WriteString(fmt.Sprintf(" - %s", p.Source.Section))
-		}
-		sb.WriteString("*\n")
-		// #91: the retrieval key, under the citation line and labelled with the
-		// exact argument name kb_get_document takes. Without it this tool is a
-		// dead end -- Source shows a bare filename (ResultProcessor stores the
-		// basename), so there is not even a path to fall back to.
-		sb.WriteString(fmt.Sprintf("document_id: %s\n\n", p.DocumentID))
-		sb.WriteString(p.Content)
-		sb.WriteString("\n")
-
-		if i < len(processed)-1 {
-			sb.WriteString("\n---\n\n")
-		}
+	texts := kbservice.RenderHandoverBlocks(h)
+	if len(h.Passages) == 0 {
+		texts = append(texts, "No past conversation matches: "+args.Query+
+			"\n\nkb_recall searches chat sources only. If chats are not indexed yet, add their folder with `conduit kb add <folder> --chat`."+
+			s.indexGuidance(ctx))
 	}
+	return textResult(texts...), nil, nil
+}
 
-	return textResult(sb.String()), nil, nil
+// toolGetPassages reads passages around a hit, by turns, or by position.
+func (s *Server) toolGetPassages(ctx context.Context, _ *mcp.CallToolRequest, args getPassagesArgs) (*mcp.CallToolResult, any, error) {
+	s.touch()
+	h, err := s.svc.Passages(ctx, kbservice.PassagesRequest{
+		PassageID:  args.PassageID,
+		Before:     args.Before,
+		After:      args.After,
+		DocumentID: args.DocumentID,
+		FromTurn:   args.FromTurn,
+		ToTurn:     args.ToTurn,
+		Start:      args.Start,
+		Count:      args.Count,
+		MaxChars:   args.MaxChars,
+	})
+	if err != nil {
+		// Both errors are fixed sentences that never repeat the input.
+		if errors.Is(err, kbservice.ErrPassageNotFound) || errors.Is(err, kbservice.ErrPassagesForm) {
+			return nil, nil, err
+		}
+		return nil, nil, errors.New("kb_get_passages failed to read the index")
+	}
+	texts := kbservice.RenderHandoverBlocks(h)
+	if len(h.Passages) == 0 {
+		texts = append(texts, "No passages in that range.")
+	}
+	return textResult(texts...), nil, nil
 }
 
 // toolListSources lists all sources.
 func (s *Server) toolListSources(ctx context.Context, _ *mcp.CallToolRequest, _ listSourcesArgs) (*mcp.CallToolResult, any, error) {
+	s.touch()
 	sources, err := s.source.List(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list sources: %w", err)
@@ -329,6 +273,7 @@ const getDocumentPathMiss = "No indexed document has that path. " +
 // now carry, and path is the alternative for a caller holding only the location
 // (kb_documents.path is UNIQUE, so it identifies a document just as precisely).
 func (s *Server) toolGetDocument(ctx context.Context, _ *mcp.CallToolRequest, args getDocumentArgs) (*mcp.CallToolResult, any, error) {
+	s.touch()
 	documentID := strings.TrimSpace(args.DocumentID)
 	path := strings.TrimSpace(args.Path)
 
@@ -336,45 +281,27 @@ func (s *Server) toolGetDocument(ctx context.Context, _ *mcp.CallToolRequest, ar
 		return nil, nil, errors.New(getDocumentKeyError)
 	}
 
-	var doc *kb.Document
-	var err error
-	if documentID != "" {
-		doc, err = s.indexer.GetDocument(ctx, documentID)
-		if err != nil {
-			return nil, nil, fmt.Errorf("get document: %w", err)
-		}
-	} else {
-		doc, err = s.indexer.GetDocumentByPath(ctx, path)
-		if errors.Is(err, kb.ErrDocumentNotFound) {
+	page, err := s.svc.DocumentText(ctx, documentID, path)
+	if err != nil {
+		if path != "" && errors.Is(err, kb.ErrDocumentNotFound) {
 			// Deliberately not wrapped: a relative path, a typo and a path
 			// belonging to another machine all get the same answer.
 			return nil, nil, errors.New(getDocumentPathMiss)
 		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("get document: %w", err)
-		}
+		return nil, nil, fmt.Errorf("get document: %w", err)
 	}
 
-	chunks, err := s.indexer.GetChunks(ctx, doc.DocumentID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("get chunks: %w", err)
+	text := fmt.Sprintf("# %s\n\nPath: %s\nType: %s\nSize: %d bytes\n\n---\n\n%s",
+		page.Doc.Title, page.Doc.Path, page.Doc.MimeType, page.Doc.Size, page.Body)
+	if page.Notice != "" {
+		text += "\n\n" + page.Notice
 	}
-
-	// Reconstruct document content from chunks
-	var contentParts []string
-	for _, chunk := range chunks {
-		contentParts = append(contentParts, chunk.Content)
-	}
-
-	// Remove overlapping content
-	content := removeOverlaps(contentParts)
-
-	return textResult(fmt.Sprintf("# %s\n\nPath: %s\nType: %s\nSize: %d bytes\n\n---\n\n%s",
-		doc.Title, doc.Path, doc.MimeType, doc.Size, content)), nil, nil
+	return textResult(text), nil, nil
 }
 
 // toolStats returns KB statistics.
 func (s *Server) toolStats(ctx context.Context, _ *mcp.CallToolRequest, args statsArgs) (*mcp.CallToolResult, any, error) {
+	s.touch()
 	var text string
 
 	if args.SourceID != "" {
@@ -455,6 +382,7 @@ const graphEmptyNote = "graph: enabled, empty\n\n" +
 //   - Graph enabled: search entities and traverse the SQLite edge tables, in
 //     the same response shape as before.
 func (s *Server) toolKagQuery(ctx context.Context, _ *mcp.CallToolRequest, args kagQueryArgs) (*mcp.CallToolResult, any, error) {
+	s.touch()
 	graphEnabled := s.graph.Enabled()
 
 	// Query-shape instrumentation. Records features of the query, never the
@@ -514,7 +442,7 @@ func (s *Server) toolKagQuery(ctx context.Context, _ *mcp.CallToolRequest, args 
 // kagFallback answers a kag_query from hybrid retrieval, prefixed with a note
 // explaining why no graph results are present.
 //
-// The fallback deliberately reuses the kb_search formatting (formatHit) so the
+// The fallback deliberately reuses the kb_search formatting (kbservice.RenderHandoverBlocks) so the
 // hits carry the same title/score/path/snippet citation fields the client
 // already knows how to read.
 func (s *Server) kagFallback(ctx context.Context, args kagQueryArgs, note string) (*mcp.CallToolResult, any, error) {
@@ -544,10 +472,14 @@ func (s *Server) kagFallback(ctx context.Context, args kagQueryArgs, note string
 
 	texts := []string{note}
 
-	result, err := s.hybrid.SearchWithFallback(ctx, query, opts)
-	if banner := degradedBanner(result); banner != "" {
-		texts = append(texts, banner)
-	}
+	h, result, err := s.svc.SearchHits(ctx, kbservice.SearchHitsRequest{
+		Tool:       ToolKAGQuery,
+		Query:      query,
+		Limit:      opts.Limit,
+		SourceID:   args.SourceID,
+		Mode:       opts.Mode,
+		RecallMode: opts.RecallMode,
+	})
 	if err != nil {
 		// Retrieval failing too is worth saying plainly, but it is still not a
 		// protocol error: the client asked a question and gets an answer about
@@ -556,14 +488,11 @@ func (s *Server) kagFallback(ctx context.Context, args kagQueryArgs, note string
 		texts = append(texts, "Retrieval fallback also failed: "+err.Error())
 		return textResult(texts...), nil, nil
 	}
+	texts = append(texts, kbservice.RenderHandoverBlocks(h)...)
 
-	for _, hit := range result.Results {
-		texts = append(texts, formatHit(hit))
-	}
-
-	if len(result.Results) == 0 {
+	if len(h.Passages) == 0 {
 		noteText := "No results found for: " + query
-		if result.Note != "" {
+		if result != nil && result.Note != "" {
 			noteText += "\n\n" + result.Note
 		}
 		noteText += s.indexGuidance(ctx)

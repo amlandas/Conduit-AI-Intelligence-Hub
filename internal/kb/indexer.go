@@ -23,6 +23,9 @@ type Indexer struct {
 	semanticErrors   int // Counter for semantic indexing failures in current batch
 	extractionErrors int // Counter for KAG extraction failures in current batch
 
+	// queue overrides the entity extractor as the extraction sink (tests).
+	queue ExtractionQueue
+
 	// modelMismatch holds the embedding-model mismatch, if any, that caused the
 	// semantic failures in this batch. It exists so the caller can say "your
 	// model changed, rebuild" instead of the generic "embedding failed, retry",
@@ -95,44 +98,89 @@ func (idx *Indexer) GetExtractionErrors() int {
 	return idx.extractionErrors
 }
 
-// Index indexes a document and its chunks.
+// ExtractionQueue receives passages for knowledge-graph entity extraction.
+// It is the seam the indexer queues through; production wires it to the
+// EntityExtractor when the graph is enabled.
+type ExtractionQueue interface {
+	Enqueue(chunkID, documentID, title, content string) error
+}
+
+// SetExtractionQueue routes extraction through q instead of the entity
+// extractor. Tests use it to observe exactly what would be queued.
+func (idx *Indexer) SetExtractionQueue(q ExtractionQueue) {
+	idx.queue = q
+}
+
+// Index indexes a document and its chunks, writing only what changed.
+func (idx *Indexer) Index(ctx context.Context, doc *Document, chunks []Chunk) error {
+	return idx.IndexWith(ctx, doc, chunks, false)
+}
+
+// IndexWith indexes a document and its chunks.
+//
+// Phase 1 (B10): a re-index writes only the passages whose ID changed. A
+// passage ID is a hash of document, position and text, so an unchanged passage
+// keeps its ID, its FTS row and its vector, and is not sent to the embedding
+// model again. For a chat log that only grows at the end, that means one
+// changed passage and the new ones -- not the whole thread -- per new turn.
+//
+// forceReembed restores the old behaviour (delete everything, embed
+// everything). `kb sync --rebuild-vectors` uses it.
 //
 // When semantic search is enabled the chunk text, its embedding and its
 // metadata are written in a SINGLE transaction, so a crash can never leave the
 // FTS index and the vector index disagreeing about what is indexed.
 //
-// Embeddings are generated BEFORE the transaction opens. They are a network
-// round trip to Ollama, and SQLite allows one writer at a time: holding the
-// write lock across that call would stall every other writer for seconds. If
-// embedding fails, ingestion proceeds without vectors -- lexical search still
-// works, and the failure is counted for reporting.
-func (idx *Indexer) Index(ctx context.Context, doc *Document, chunks []Chunk) error {
+// Embeddings are generated BEFORE the transaction opens. They are a call to
+// the embedding sidecar, and SQLite allows one writer at a time: holding the
+// write lock across that call would stall every other writer. If embedding
+// fails, ingestion proceeds without vectors -- lexical search still works, and
+// the failure is counted for reporting.
+func (idx *Indexer) IndexWith(ctx context.Context, doc *Document, chunks []Chunk, forceReembed bool) error {
+	if doc.Kind == "" {
+		doc.Kind = DocumentKindDocument
+	}
+
 	// Chunk IDs must be known before embedding so the vector rows can be keyed
 	// by them inside the transaction.
 	//
 	// The id is recomputed rather than trusted: a caller may have chunked
 	// without setting ChunkOptions.DocumentID, and the document identity has to
-	// be in the hash. ChunkID is the same function Chunker uses, so a chunker
-	// that was told the document id produces exactly these values (issue #72 was
-	// two id functions that could disagree).
+	// be in the hash. ChunkID is the same function Chunker uses (issue #72).
 	chunksWithIDs := make([]Chunk, len(chunks))
 	for i, chunk := range chunks {
 		chunksWithIDs[i] = chunk
 		chunksWithIDs[i].ChunkID = ChunkID(doc.DocumentID, i, chunk.Content)
 	}
 
+	// What is already stored, and which of it already has a vector.
+	existing, withVector, err := idx.storedChunkIDs(ctx, doc.DocumentID)
+	if err != nil {
+		return err
+	}
+	if forceReembed {
+		existing, withVector = map[string]bool{}, map[string]bool{}
+	}
+
+	newIDs := make(map[string]bool, len(chunksWithIDs))
+	var toEmbed []Chunk
+	for _, c := range chunksWithIDs {
+		newIDs[c.ChunkID] = true
+		if !existing[c.ChunkID] {
+			toEmbed = append(toEmbed, c)
+		} else if !withVector[c.ChunkID] {
+			// Kept passage with no vector yet (an earlier embedding failure, or
+			// a vector space that was reset): fill it in now.
+			toEmbed = append(toEmbed, c)
+		}
+	}
+
 	var embeddings [][]float32
-	if idx.semantic != nil && len(chunksWithIDs) > 0 {
+	if idx.semantic != nil && len(toEmbed) > 0 {
 		var embErr error
-		embeddings, embErr = idx.semantic.EmbedChunks(ctx, chunksWithIDs)
+		embeddings, embErr = idx.semantic.EmbedChunks(ctx, toEmbed)
 		if embErr != nil {
-			// Info, not Warn (#98). This fires once PER DOCUMENT, and the one
-			// cause that matters -- no embedding provider -- makes it fire for
-			// every document in the sync. A thousand identical lines is not a
-			// warning, it is a wall. semanticErrors is counted here and `kb
-			// sync` reports the aggregate ("Semantic indexing failed for N
-			// documents") along with what to do about it; the per-document
-			// detail is available at --log-level info.
+			// Info, not Warn (#98): see the aggregate report in `kb sync`.
 			idx.logger.Info().
 				Err(embErr).
 				Str("document_id", doc.DocumentID).
@@ -142,80 +190,139 @@ func (idx *Indexer) Index(ctx context.Context, doc *Document, chunks []Chunk) er
 		}
 	}
 
+	// The store opens transactions IMMEDIATE (see internal/store), so this
+	// takes the write lock now. What is stored is read again UNDER the lock:
+	// the read above was only to decide what to embed, and another process
+	// (a CLI sync next to an MCP sync on use) may have indexed this document
+	// while the embedding call ran. Deciding inserts and deletes from the
+	// stale read is how a passage got stored twice.
 	tx, err := idx.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
 	defer tx.Rollback()
 
-	// Delete existing document and chunks if updating
-	if err := idx.deleteInTx(ctx, tx, doc.DocumentID); err != nil {
-		return fmt.Errorf("delete existing: %w", err)
+	var oldTitle, oldPath sql.NullString
+	docExisted := tx.QueryRowContext(ctx, `SELECT title, path FROM kb_documents WHERE document_id = ?`, doc.DocumentID).
+		Scan(&oldTitle, &oldPath) == nil
+
+	var stale []string
+	var toInsert []Chunk
+	var kept []Chunk
+	var txVec map[string]bool
+	if forceReembed {
+		stale, err = idx.allChunkIDsTx(ctx, tx, doc.DocumentID)
+		if err != nil {
+			return err
+		}
+		toInsert = chunksWithIDs
+		txVec = map[string]bool{}
+	} else {
+		var txExisting map[string]bool
+		txExisting, txVec, err = idx.storedChunkIDsTx(ctx, tx, doc.DocumentID)
+		if err != nil {
+			return err
+		}
+		for id := range txExisting {
+			if !newIDs[id] {
+				stale = append(stale, id)
+			}
+		}
+		for _, c := range chunksWithIDs {
+			if txExisting[c.ChunkID] {
+				kept = append(kept, c)
+			} else {
+				toInsert = append(toInsert, c)
+			}
+		}
+	}
+	if err := idx.deleteChunksInTx(ctx, tx, doc.DocumentID, stale); err != nil {
+		return fmt.Errorf("delete stale passages: %w", err)
 	}
 
-	// Insert document
-	metadataJSON, _ := json.Marshal(doc.Metadata)
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO kb_documents
-		(document_id, source_id, path, title, mime_type, size, modified_at, indexed_at, hash, metadata, chunk_count)
-		VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?)
-	`, doc.DocumentID, doc.SourceID, doc.Path, doc.Title, doc.MimeType,
-		doc.Size, doc.ModifiedAt.Format("2006-01-02 15:04:05"),
-		doc.Hash, string(metadataJSON), len(chunks))
-
-	if err != nil {
-		return fmt.Errorf("insert document: %w", err)
+	if err := idx.upsertDocumentTx(ctx, tx, doc, len(chunks)); err != nil {
+		return err
 	}
 
-	// Insert chunks with unique IDs that include document context
-	for i, chunk := range chunks {
-		uniqueChunkID := chunksWithIDs[i].ChunkID
+	// A kept passage has the same text and position index, but where it sits
+	// in the file can move when an earlier part was edited. Positions and
+	// turn metadata are refreshed so a rebuilt transcript stays exact.
+	for _, c := range kept {
+		metaJSON, _ := json.Marshal(c.Metadata)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE kb_chunks SET start_char = ?, end_char = ?, metadata = ?,
+			       turn_start = ?, turn_end = ?, ts_start = ?, ts_end = ?, turn_part = ?
+			WHERE chunk_id = ?`,
+			c.StartChar, c.EndChar, string(metaJSON),
+			nullInt(c.TurnStart), nullInt(c.TurnEnd),
+			nullStr(FormatChatTime(c.TsStart)), nullStr(FormatChatTime(c.TsEnd)),
+			nullIntIf(c.TurnPart, c.TurnStart > 0), c.ChunkID); err != nil {
+			return fmt.Errorf("refresh passage %d: %w", c.Index, err)
+		}
+	}
 
+	for _, chunk := range toInsert {
 		chunkMetaJSON, _ := json.Marshal(chunk.Metadata)
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO kb_chunks
-			(chunk_id, document_id, chunk_index, content, start_char, end_char, metadata)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-		`, uniqueChunkID, doc.DocumentID, chunk.Index, chunk.Content,
-			chunk.StartChar, chunk.EndChar, string(chunkMetaJSON))
-
+			(chunk_id, document_id, chunk_index, content, start_char, end_char, metadata,
+			 turn_start, turn_end, ts_start, ts_end, turn_part)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, chunk.ChunkID, doc.DocumentID, chunk.Index, chunk.Content,
+			chunk.StartChar, chunk.EndChar, string(chunkMetaJSON),
+			nullInt(chunk.TurnStart), nullInt(chunk.TurnEnd),
+			nullStr(FormatChatTime(chunk.TsStart)), nullStr(FormatChatTime(chunk.TsEnd)),
+			nullIntIf(chunk.TurnPart, chunk.TurnStart > 0))
 		if err != nil {
 			return fmt.Errorf("insert chunk %d: %w", chunk.Index, err)
 		}
 
-		// Insert into FTS index
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO kb_fts (rowid, document_id, chunk_id, content, title, path)
-			VALUES (
-				(SELECT rowid FROM kb_chunks WHERE chunk_id = ?),
-				?, ?, ?, ?, ?
-			)
-		`, uniqueChunkID, doc.DocumentID, uniqueChunkID, chunk.Content, doc.Title, doc.Path)
-
+			VALUES ((SELECT rowid FROM kb_chunks WHERE chunk_id = ?), ?, ?, ?, ?, ?)
+		`, chunk.ChunkID, doc.DocumentID, chunk.ChunkID, chunk.Content, doc.Title, doc.Path)
 		if err != nil {
-			// Try alternative insert without rowid reference
 			_, err = tx.ExecContext(ctx, `
 				INSERT INTO kb_fts (document_id, chunk_id, content, title, path)
 				VALUES (?, ?, ?, ?, ?)
-			`, doc.DocumentID, uniqueChunkID, chunk.Content, doc.Title, doc.Path)
+			`, doc.DocumentID, chunk.ChunkID, chunk.Content, doc.Title, doc.Path)
 			if err != nil {
 				return fmt.Errorf("insert FTS %d: %w", chunk.Index, err)
 			}
 		}
 	}
 
+	// A renamed title or path must reach the FTS rows of kept passages too,
+	// since title and path are searchable columns there. Only when it changed:
+	// the update scans the FTS table.
+	if docExisted && len(kept) > 0 && (oldTitle.String != doc.Title || oldPath.String != doc.Path) {
+		if _, err := tx.ExecContext(ctx, `UPDATE kb_fts SET title = ?, path = ? WHERE document_id = ?`,
+			doc.Title, doc.Path, doc.DocumentID); err != nil {
+			return fmt.Errorf("refresh FTS titles: %w", err)
+		}
+	}
+
+	// Vectors: only for passages that exist now and still have none. A
+	// passage another process stored meanwhile without our embedding gets
+	// its vector the next time this document is indexed, or from
+	// `conduit kb migrate`, which fills in missing vectors.
+	var vecChunks []Chunk
+	var vecs [][]float32
+	if embeddings != nil {
+		for i, c := range toEmbed {
+			if !txVec[c.ChunkID] && newIDs[c.ChunkID] {
+				vecChunks = append(vecChunks, c)
+				vecs = append(vecs, embeddings[i])
+			}
+		}
+	}
+
 	// Write vectors in the SAME transaction as the chunk text and metadata.
-	// A vector write failure aborts the whole document rather than committing a
-	// half-indexed state; the caller retries the document as a unit.
-	if idx.semantic != nil && embeddings != nil {
-		if err := idx.semantic.IndexVectorsTx(ctx, tx, doc, chunksWithIDs, embeddings); err != nil {
-			// One failure here is not like the others. A model mismatch means
-			// the vector was REFUSED, not that the write broke: the guard runs
-			// before any row is touched, so the transaction is clean and the
-			// lexical half of this document is perfectly good. Failing the whole
-			// document would cost the user their keyword search over content
-			// that has nothing wrong with it, which is the opposite of graceful
-			// degradation (#107).
+	if idx.semantic != nil && len(vecChunks) > 0 {
+		if err := idx.semantic.IndexVectorsTx(ctx, tx, doc, vecChunks, vecs); err != nil {
+			// A model mismatch means the vector was REFUSED before any row was
+			// touched, so the lexical half of this document is still good
+			// (#107).
 			if errors.Is(err, ErrEmbeddingModelMismatch) {
 				idx.logger.Info().
 					Err(err).
@@ -233,46 +340,206 @@ func (idx *Indexer) Index(ctx context.Context, doc *Document, chunks []Chunk) er
 		return fmt.Errorf("commit: %w", err)
 	}
 
-	// Queue entity extraction if KAG is enabled
-	if idx.HasEntityExtraction() {
-		for _, chunk := range chunksWithIDs {
-			// Queue chunk for background extraction (non-blocking)
-			if idx.kagConfig.Extraction.EnableBackground {
-				if err := idx.entityExtractor.QueueChunk(chunk.ChunkID, doc.DocumentID, doc.Title, chunk.Content); err != nil {
-					idx.logger.Debug().
-						Err(err).
-						Str("chunk_id", chunk.ChunkID).
-						Msg("failed to queue chunk for extraction, queue may be full")
-					idx.extractionErrors++
-				}
-			} else {
-				// Synchronous extraction (slower but immediate)
-				_, err := idx.entityExtractor.ExtractFromChunk(ctx, chunk.ChunkID, doc.DocumentID, doc.Title, chunk.Content)
-				if err != nil {
-					idx.logger.Debug().
-						Err(err).
-						Str("chunk_id", chunk.ChunkID).
-						Msg("entity extraction failed for chunk")
-					idx.extractionErrors++
-				}
-			}
-		}
-		idx.logger.Debug().
-			Str("document_id", doc.DocumentID).
-			Int("chunks_queued", len(chunksWithIDs)).
-			Bool("background", idx.kagConfig.Extraction.EnableBackground).
-			Msg("queued document for entity extraction")
-	}
+	idx.queueForExtraction(ctx, doc, toInsert)
 
 	idx.logger.Debug().
 		Str("document_id", doc.DocumentID).
 		Str("path", doc.Path).
 		Int("chunks", len(chunks)).
+		Int("written", len(toInsert)).
+		Int("removed", len(stale)).
+		Int("embedded", len(toEmbed)).
 		Bool("semantic", idx.semantic != nil).
-		Bool("kag", idx.HasEntityExtraction()).
 		Msg("indexed document")
 
 	return nil
+}
+
+// queueForExtraction hands newly written passages to knowledge-graph entity
+// extraction when the graph is on.
+//
+// Conversations are never queued (B14, AC-35). Chat text is the most private
+// thing Conduit holds, and extraction can be configured to use a cloud model;
+// phase 3 owns any decision to change that.
+func (idx *Indexer) queueForExtraction(ctx context.Context, doc *Document, chunks []Chunk) {
+	if doc.Kind == DocumentKindConversation || len(chunks) == 0 {
+		return
+	}
+	if idx.queue != nil {
+		for _, c := range chunks {
+			if err := idx.queue.Enqueue(c.ChunkID, doc.DocumentID, doc.Title, c.Content); err != nil {
+				idx.extractionErrors++
+			}
+		}
+		return
+	}
+	if !idx.HasEntityExtraction() {
+		return
+	}
+	for _, chunk := range chunks {
+		if idx.kagConfig.Extraction.EnableBackground {
+			if err := idx.entityExtractor.QueueChunk(chunk.ChunkID, doc.DocumentID, doc.Title, chunk.Content); err != nil {
+				idx.logger.Debug().Err(err).Str("chunk_id", chunk.ChunkID).Msg("failed to queue chunk for extraction, queue may be full")
+				idx.extractionErrors++
+			}
+		} else if _, err := idx.entityExtractor.ExtractFromChunk(ctx, chunk.ChunkID, doc.DocumentID, doc.Title, chunk.Content); err != nil {
+			idx.logger.Debug().Err(err).Str("chunk_id", chunk.ChunkID).Msg("entity extraction failed for chunk")
+			idx.extractionErrors++
+		}
+	}
+}
+
+// storedChunkIDs returns the stored passage IDs of a document and the subset
+// that has a vector.
+func (idx *Indexer) storedChunkIDs(ctx context.Context, documentID string) (map[string]bool, map[string]bool, error) {
+	return idx.storedChunkIDsQ(ctx, idx.db, documentID)
+}
+
+// storedChunkIDsTx is storedChunkIDs inside a transaction.
+func (idx *Indexer) storedChunkIDsTx(ctx context.Context, tx *sql.Tx, documentID string) (map[string]bool, map[string]bool, error) {
+	return idx.storedChunkIDsQ(ctx, tx, documentID)
+}
+
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func (idx *Indexer) storedChunkIDsQ(ctx context.Context, q queryer, documentID string) (map[string]bool, map[string]bool, error) {
+	all := map[string]bool{}
+	vec := map[string]bool{}
+	rows, err := q.QueryContext(ctx, `SELECT chunk_id FROM kb_chunks WHERE document_id = ?`, documentID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read stored passages: %w", err)
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			all[id] = true
+		}
+	}
+	rows.Close()
+	if len(all) == 0 || idx.semantic == nil {
+		return all, vec, nil
+	}
+	vrows, err := q.QueryContext(ctx, `SELECT chunk_id FROM kb_vectors WHERE document_id = ?`, documentID)
+	if err != nil {
+		if isMissingTableErr(err) {
+			return all, vec, nil
+		}
+		return nil, nil, fmt.Errorf("read stored vectors: %w", err)
+	}
+	for vrows.Next() {
+		var id string
+		if err := vrows.Scan(&id); err == nil {
+			vec[id] = true
+		}
+	}
+	vrows.Close()
+	return all, vec, nil
+}
+
+func (idx *Indexer) allChunkIDsTx(ctx context.Context, tx *sql.Tx, documentID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT chunk_id FROM kb_chunks WHERE document_id = ?`, documentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids, rows.Err()
+}
+
+// deleteChunksInTx is the ONE place passages are removed from the index:
+// their FTS rows, their vectors and the passages themselves.
+//
+// Phase 2 (lineage) may need to keep passages that were already handed to an
+// AI tool; having a single delete path keeps that a small change.
+func (idx *Indexer) deleteChunksInTx(ctx context.Context, tx *sql.Tx, documentID string, chunkIDs []string) error {
+	if len(chunkIDs) == 0 {
+		return nil
+	}
+	const batch = 400
+	for start := 0; start < len(chunkIDs); start += batch {
+		end := start + batch
+		if end > len(chunkIDs) {
+			end = len(chunkIDs)
+		}
+		ids := chunkIDs[start:end]
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		args := make([]any, 0, len(ids)+1)
+		args = append(args, documentID)
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM kb_fts WHERE document_id = ? AND chunk_id IN (`+ph+`)`, args...); err != nil {
+			return fmt.Errorf("delete fts: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM kb_vectors WHERE document_id = ? AND chunk_id IN (`+ph+`)`, args...); err != nil && !isMissingTableErr(err) {
+			return fmt.Errorf("delete vectors: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM kb_chunks WHERE document_id = ? AND chunk_id IN (`+ph+`)`, args...); err != nil {
+			return fmt.Errorf("delete chunks: %w", err)
+		}
+	}
+	return nil
+}
+
+// upsertDocumentTx writes the document row without deleting it first:
+// deleting would cascade to the passages that are being kept.
+func (idx *Indexer) upsertDocumentTx(ctx context.Context, tx *sql.Tx, doc *Document, chunkCount int) error {
+	metadataJSON, _ := json.Marshal(doc.Metadata)
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO kb_documents
+		(document_id, source_id, path, title, mime_type, size, modified_at, indexed_at, hash, metadata, chunk_count,
+		 kind, origin, started_at, ended_at, turn_count)
+		VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(document_id) DO UPDATE SET
+			source_id = excluded.source_id, path = excluded.path, title = excluded.title,
+			mime_type = excluded.mime_type, size = excluded.size, modified_at = excluded.modified_at,
+			indexed_at = excluded.indexed_at, hash = excluded.hash, metadata = excluded.metadata,
+			chunk_count = excluded.chunk_count, kind = excluded.kind, origin = excluded.origin,
+			started_at = excluded.started_at, ended_at = excluded.ended_at, turn_count = excluded.turn_count
+	`, doc.DocumentID, doc.SourceID, doc.Path, doc.Title, doc.MimeType,
+		doc.Size, FormatModTime(doc.ModifiedAt), doc.Hash, string(metadataJSON), chunkCount,
+		doc.Kind, nullStr(doc.Origin), nullStr(FormatChatTime(doc.StartedAt)), nullStr(FormatChatTime(doc.EndedAt)),
+		nullIntIf(doc.TurnCount, doc.Kind == DocumentKindConversation))
+	if err != nil {
+		return fmt.Errorf("insert document: %w", err)
+	}
+	return nil
+}
+
+// touchDocument records a new size and modified time for a document whose
+// content did not change, so the next sync can skip reading it.
+func (idx *Indexer) touchDocument(ctx context.Context, documentID string, size int64, modified time.Time) {
+	_, _ = idx.db.ExecContext(ctx, `UPDATE kb_documents SET size = ?, modified_at = ? WHERE document_id = ?`,
+		size, FormatModTime(modified), documentID)
+}
+
+func nullStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func nullInt(i int) any {
+	if i == 0 {
+		return nil
+	}
+	return i
+}
+
+func nullIntIf(i int, ok bool) any {
+	if !ok {
+		return nil
+	}
+	return i
 }
 
 // Delete removes a document and its chunks from the index.
@@ -331,36 +598,24 @@ func (idx *Indexer) DeleteBySource(ctx context.Context, sourceID string) (int, e
 	return deleted, nil
 }
 
-// deleteInTx deletes a document within a transaction.
+// deleteInTx deletes a document within a transaction: its passages through
+// the single passage-delete path, then the document row.
 func (idx *Indexer) deleteInTx(ctx context.Context, tx *sql.Tx, documentID string) error {
-	// Delete from FTS first
-	_, err := tx.ExecContext(ctx, `DELETE FROM kb_fts WHERE document_id = ?`, documentID)
+	ids, err := idx.allChunkIDsTx(ctx, tx, documentID)
 	if err != nil {
+		return fmt.Errorf("list passages: %w", err)
+	}
+	if err := idx.deleteChunksInTx(ctx, tx, documentID, ids); err != nil {
+		return err
+	}
+	// FTS rows written by very old builds may lack a matching passage; sweep
+	// them by document so a delete never leaves searchable ghosts.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM kb_fts WHERE document_id = ?`, documentID); err != nil {
 		return fmt.Errorf("delete fts: %w", err)
 	}
-
-	// Delete vectors in the same transaction. The foreign key on kb_vectors
-	// would cascade from kb_chunks anyway, but doing it explicitly keeps the
-	// behaviour identical whether or not foreign_keys is enabled on the
-	// connection, and tolerates a database that predates migration 005.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM kb_vectors WHERE document_id = ?`, documentID); err != nil {
-		if !isMissingTableErr(err) {
-			return fmt.Errorf("delete vectors: %w", err)
-		}
-	}
-
-	// Delete chunks
-	_, err = tx.ExecContext(ctx, `DELETE FROM kb_chunks WHERE document_id = ?`, documentID)
-	if err != nil {
-		return fmt.Errorf("delete chunks: %w", err)
-	}
-
-	// Delete document
-	_, err = tx.ExecContext(ctx, `DELETE FROM kb_documents WHERE document_id = ?`, documentID)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM kb_documents WHERE document_id = ?`, documentID); err != nil {
 		return fmt.Errorf("delete document: %w", err)
 	}
-
 	return nil
 }
 
@@ -407,7 +662,9 @@ func (idx *Indexer) GetDocumentByPath(ctx context.Context, path string) (*Docume
 func (idx *Indexer) getDocumentBy(ctx context.Context, column, value string) (*Document, error) {
 	row := idx.db.QueryRowContext(ctx, `
 		SELECT document_id, source_id, path, title, mime_type, size,
-		       modified_at, indexed_at, hash, metadata, chunk_count
+		       modified_at, indexed_at, hash, metadata, chunk_count,
+		       COALESCE(kind, 'document'), COALESCE(origin, ''), COALESCE(started_at, ''),
+		       COALESCE(ended_at, ''), COALESCE(turn_count, 0)
 		FROM kb_documents
 		WHERE `+column+` = ?
 	`, value)
@@ -415,11 +672,15 @@ func (idx *Indexer) getDocumentBy(ctx context.Context, column, value string) (*D
 	var doc Document
 	var modifiedAt, indexedAt sql.NullString
 	var metadata string
+	var startedAt, endedAt string
 
 	err := row.Scan(
 		&doc.DocumentID, &doc.SourceID, &doc.Path, &doc.Title, &doc.MimeType,
 		&doc.Size, &modifiedAt, &indexedAt, &doc.Hash, &metadata, &doc.ChunkCount,
+		&doc.Kind, &doc.Origin, &startedAt, &endedAt, &doc.TurnCount,
 	)
+	doc.StartedAt = ParseStoredTime(startedAt)
+	doc.EndedAt = ParseStoredTime(endedAt)
 	if err == sql.ErrNoRows {
 		return nil, ErrDocumentNotFound
 	}
@@ -428,7 +689,7 @@ func (idx *Indexer) getDocumentBy(ctx context.Context, column, value string) (*D
 	}
 
 	if modifiedAt.Valid {
-		doc.ModifiedAt, _ = time.Parse("2006-01-02 15:04:05", modifiedAt.String)
+		doc.ModifiedAt = parseModTime(modifiedAt.String)
 	}
 	if indexedAt.Valid {
 		doc.IndexedAt, _ = time.Parse("2006-01-02 15:04:05", indexedAt.String)
@@ -441,7 +702,9 @@ func (idx *Indexer) getDocumentBy(ctx context.Context, column, value string) (*D
 // GetChunks retrieves chunks for a document.
 func (idx *Indexer) GetChunks(ctx context.Context, documentID string) ([]Chunk, error) {
 	rows, err := idx.db.QueryContext(ctx, `
-		SELECT chunk_id, chunk_index, content, start_char, end_char, metadata
+		SELECT chunk_id, chunk_index, content, start_char, end_char, metadata,
+		       COALESCE(turn_start, 0), COALESCE(turn_end, 0), COALESCE(turn_part, 0),
+		       COALESCE(ts_start, ''), COALESCE(ts_end, '')
 		FROM kb_chunks
 		WHERE document_id = ?
 		ORDER BY chunk_index
@@ -455,13 +718,17 @@ func (idx *Indexer) GetChunks(ctx context.Context, documentID string) ([]Chunk, 
 	for rows.Next() {
 		var chunk Chunk
 		var metadata string
+		var tsStart, tsEnd string
 
 		if err := rows.Scan(
 			&chunk.ChunkID, &chunk.Index, &chunk.Content,
 			&chunk.StartChar, &chunk.EndChar, &metadata,
+			&chunk.TurnStart, &chunk.TurnEnd, &chunk.TurnPart, &tsStart, &tsEnd,
 		); err != nil {
 			continue
 		}
+		chunk.TsStart = ParseStoredTime(tsStart)
+		chunk.TsEnd = ParseStoredTime(tsEnd)
 
 		json.Unmarshal([]byte(metadata), &chunk.Metadata)
 		chunks = append(chunks, chunk)
@@ -570,3 +837,36 @@ func (idx *Indexer) Rebuild(ctx context.Context) error {
 // WP-3.4 deleted Indexer.generateUniqueChunkID. It was the second of the two
 // chunk-id functions tracked as issue #72; the surviving one is kb.ChunkID in
 // chunker.go, which hashes the identical "documentID:index:content" payload.
+
+// parseModTime reads a stored modified_at: the phase 1 UTC form with
+// nanoseconds, or v2's local-time form without.
+func parseModTime(s string) time.Time {
+	if t, err := time.Parse("2006-01-02 15:04:05.000000000", s); err == nil {
+		return t
+	}
+	if t, err := time.ParseInLocation("2006-01-02 15:04:05", s, time.Local); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+// Knowledge-graph chunk selection. kag-sync builds its queries from these so
+// that chat passages can never be selected for entity extraction (B14).
+const (
+	// KAGExcludeConversations is the condition every kag-sync selection adds.
+	// It needs kb_documents joined as d.
+	KAGExcludeConversations = `COALESCE(d.kind, 'document') <> 'conversation'`
+
+	// KAGPendingChunksSQL selects passages not yet extracted (or failed).
+	KAGPendingChunksSQL = `SELECT c.chunk_id, c.document_id, c.content, COALESCE(d.title, '') AS title
+		FROM kb_chunks c
+		LEFT JOIN kb_extraction_status s ON c.chunk_id = s.chunk_id
+		LEFT JOIN kb_documents d ON c.document_id = d.document_id
+		WHERE (s.status IS NULL OR s.status = 'error') AND ` + KAGExcludeConversations
+
+	// KAGAllChunksSQL selects every eligible passage (kag-sync --force).
+	KAGAllChunksSQL = `SELECT c.chunk_id, c.document_id, c.content, COALESCE(d.title, '') AS title
+		FROM kb_chunks c
+		LEFT JOIN kb_documents d ON c.document_id = d.document_id
+		WHERE ` + KAGExcludeConversations
+)

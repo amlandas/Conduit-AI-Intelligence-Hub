@@ -349,3 +349,25 @@ If you encounter an issue not listed here:
 
 For MCP integration problems, set `mcp.kb.logging.to_stderr: true` and include
 the server log from your AI client.
+
+### Phase 1: the Claude Code reader has not been checked against a real session file
+
+The Claude Code `.jsonl` reader follows the format as documented and as seen
+in tests built from it, not a session file from a real machine. Lines it
+cannot use are skipped and counted, and a file it cannot read at all is named
+in the `kb sync` output, so a format change fails loudly rather than silently.
+Report any skipped Claude Code file.
+
+### Phase 1: date filters apply to chat passages only
+
+`kb_recall --since/--until` filters on turn times. Ordinary documents have no
+per-passage time, so a date filter never matches them; kb_recall searches
+conversations only, so this matters only to library callers.
+
+### Phase 1: `conduit kb search` keeps its v2 output
+
+The CLI's `kb search` prints through its v2-compatible response shape (the
+`--json` contract the desktop GUI parsed). It has no size budget; its hits are
+whole passages since phase 1. `kb recall` and `kb passages` use the shared
+renderer that the MCP tools use.
+
