@@ -15,6 +15,10 @@ const (
 	ToolGetDocument       = "kb_get_document"
 	ToolStats             = "kb_stats"
 	ToolKAGQuery          = "kag_query"
+
+	// Phase 1.
+	ToolRecall      = "kb_recall"
+	ToolGetPassages = "kb_get_passages"
 )
 
 // ToolNames lists every tool this server registers.
@@ -26,6 +30,8 @@ var ToolNames = []string{
 	ToolGetDocument,
 	ToolStats,
 	ToolKAGQuery,
+	ToolRecall,
+	ToolGetPassages,
 }
 
 // ---------------------------------------------------------------------------
@@ -81,6 +87,32 @@ type kagQueryArgs struct {
 	MaxHops          int      `json:"max_hops"`
 	Limit            int      `json:"limit"`
 	SourceID         string   `json:"source_id"`
+}
+
+// recallArgs are kb_recall's arguments (phase 1).
+type recallArgs struct {
+	Query      string `json:"query"`
+	Limit      int    `json:"limit"`
+	DocumentID string `json:"document_id"`
+	Since      string `json:"since"`
+	Until      string `json:"until"`
+	Context    int    `json:"context"`
+	MaxChars   int    `json:"max_chars"`
+}
+
+// getPassagesArgs are kb_get_passages' arguments (phase 1). Exactly one form
+// is enforced in the library, with a sentence that teaches the flow, for the
+// same reason as getDocumentArgs.
+type getPassagesArgs struct {
+	PassageID  string `json:"passage_id"`
+	Before     int    `json:"before"`
+	After      int    `json:"after"`
+	DocumentID string `json:"document_id"`
+	FromTurn   int    `json:"from_turn"`
+	ToTurn     int    `json:"to_turn"`
+	Start      int    `json:"start"`
+	Count      int    `json:"count"`
+	MaxChars   int    `json:"max_chars"`
 }
 
 // ---------------------------------------------------------------------------
@@ -198,7 +230,8 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name: ToolGetDocument,
 		Description: "Retrieve the full content of a specific document. Supply exactly one of document_id or path. " +
-			"Flow: run kb_search (or kb_lexical_search / kb_search_with_context), copy the 'document_id:' value printed under the hit you want, then pass it here.",
+			"Flow: run kb_search (or kb_lexical_search / kb_search_with_context), copy the 'document_id:' value printed under the hit you want, then pass it here. " +
+			"A document over 20,000 characters returns its first 20,000 and a notice naming the kb_get_passages call that continues it.",
 		InputSchema: object(map[string]*jsonschema.Schema{
 			"document_id": str("The value from the 'document_id:' line of a search hit. Preferred key."),
 			"path":        str("Absolute path of the document, exactly as printed on a search hit's 'Path:' line. Alternative to document_id."),
@@ -237,4 +270,44 @@ func (s *Server) registerTools() {
 			"source_id":         str("Filter to entities from a specific source"),
 		}, "query"),
 	}, s.toolKagQuery)
+
+	// Phase 1. New descriptions; nothing above this line changed except the
+	// last sentence of kb_get_document.
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name: ToolRecall,
+		Description: "Search past conversations (chat logs indexed from a chat source) for something said earlier -- in this chat or an older one. " +
+			"Use it when the user refers back to a decision, a file name, a number, who owns something, or anything discussed before, especially after the conversation was compacted or in a new session. " +
+			"Returns word-for-word turns, never a summary: each hit prints the speaker, turn numbers and date, plus 'document_id:' and 'passage_id:' lines. " +
+			"Follow up with kb_get_passages (passage_id) to read what came just before and after a hit, or narrow with document_id (one thread) and since/until (ISO dates). " +
+			"Only conversations are searched; use kb_search for documents.",
+		InputSchema: object(map[string]*jsonschema.Schema{
+			"query":       str("What to look for, in the user's own words or as distinctive keywords (a file name, a port, a person)."),
+			"limit":       integer("Number of hits (default: 8, max: 30)"),
+			"document_id": str("Search inside one conversation only: the 'document_id:' value from a hit."),
+			"since":       str("Only turns on or after this ISO date or time (e.g. 2026-11-03)."),
+			"until":       str("Only turns on or before this ISO date or time; a date includes the whole day."),
+			"context":     integer("Also return this many passages before and after each hit (default: 0, max: 2)."),
+			"max_chars":   integer("Response budget in characters of passage text (default: 12000, max: 40000). Lower-ranked hits beyond it are cut with a marker or listed."),
+		}, "query"),
+	}, s.toolRecall)
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name: ToolGetPassages,
+		Description: "Read stored passages word for word without loading a whole file. Give exactly one form: " +
+			"(1) passage_id from a hit, with before/after (default 2 each, max 10), to read around it; " +
+			"(2) document_id with from_turn and to_turn, to read a range of turns of a conversation; " +
+			"(3) document_id with start and count (default 20), to page through a document or thread by position. " +
+			"When more text remains the response ends with the start value to ask for next.",
+		InputSchema: object(map[string]*jsonschema.Schema{
+			"passage_id":  str("The value from a hit's 'passage_id:' line (form 1)."),
+			"before":      integer("Passages to include before passage_id (default: 2, max: 10)."),
+			"after":       integer("Passages to include after passage_id (default: 2, max: 10)."),
+			"document_id": str("The value from a hit's 'document_id:' line (forms 2 and 3)."),
+			"from_turn":   integer("First turn to read (form 2)."),
+			"to_turn":     integer("Last turn to read (form 2)."),
+			"start":       integer("First passage position, from 0 (form 3)."),
+			"count":       integer("Number of passages (form 3; default: 20, max: 100)."),
+			"max_chars":   integer("Response budget in characters (default: 12000, max: 40000). Reading stops before it and says where to continue."),
+		}),
+	}, s.toolGetPassages)
 }

@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ResultProcessor post-processes search results for cleaner output.
@@ -28,6 +29,26 @@ type ProcessedResult struct {
 	ChunkCount int               `json:"chunk_count"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
 	Source     SourceInfo        `json:"source"`
+
+	// Excerpts are the separate pieces Content is made of, in document order.
+	// Only true neighbours are merged into one excerpt (B6), and each keeps
+	// its own position and passage IDs. Additive JSON field.
+	Excerpts []Excerpt `json:"excerpts,omitempty"`
+
+	// Kind is "document" or "conversation".
+	Kind string `json:"kind,omitempty"`
+}
+
+// Excerpt is a run of consecutive passages from one document.
+type Excerpt struct {
+	Start     int       `json:"start"` // first passage index
+	End       int       `json:"end"`   // last passage index
+	ChunkIDs  []string  `json:"chunk_ids"`
+	Text      string    `json:"text"`
+	TurnStart int       `json:"turn_start,omitempty"`
+	TurnEnd   int       `json:"turn_end,omitempty"`
+	TsStart   time.Time `json:"ts_start,omitempty"`
+	TsEnd     time.Time `json:"ts_end,omitempty"`
 }
 
 // SourceInfo provides citation-ready source information.
@@ -37,16 +58,45 @@ type SourceInfo struct {
 	Section string `json:"section,omitempty"`
 }
 
-// ProcessResults processes raw search hits into cleaner, merged results.
+// ProcessResults groups raw hits by document, merges neighbouring passages and
+// orders documents best first.
+//
+// Phase 1 fixed three defects here:
+//
+//   - B1: documents were sorted ascending, with a comment left over from BM25,
+//     on hybrid scores where higher is better -- so the tool kept the WORST
+//     documents and truncated away the best. In the v2 audit it lost 4 of 7
+//     answers that plain search found.
+//   - B2: a document's score was the average of its passages, which punished a
+//     document with one strong passage and several weak ones. It is now the
+//     best passage's score.
+//   - B6: merging relied on a position value hits did not carry, so every
+//     passage of a document was glued together whatever the distance between
+//     them. Hits now carry ChunkIndex; only consecutive passages merge.
+//
+// The score scale is detected, not assumed: hybrid scores are positive and
+// higher is better, raw BM25 scores are negative and lower is better.
 func (p *ResultProcessor) ProcessResults(hits []SearchHit) []ProcessedResult {
 	if len(hits) == 0 {
 		return nil
 	}
 
-	// Group hits by document
+	lowerIsBetter := true
+	for _, h := range hits {
+		if h.Score > 0 {
+			lowerIsBetter = false
+			break
+		}
+	}
+	better := func(a, b float64) bool {
+		if lowerIsBetter {
+			return a < b
+		}
+		return a > b
+	}
+
 	byDoc := make(map[string][]SearchHit)
 	docOrder := make([]string, 0)
-
 	for _, hit := range hits {
 		if _, exists := byDoc[hit.DocumentID]; !exists {
 			docOrder = append(docOrder, hit.DocumentID)
@@ -54,82 +104,132 @@ func (p *ResultProcessor) ProcessResults(hits []SearchHit) []ProcessedResult {
 		byDoc[hit.DocumentID] = append(byDoc[hit.DocumentID], hit)
 	}
 
-	var results []ProcessedResult
+	results := make([]ProcessedResult, 0, len(docOrder))
 	for _, docID := range docOrder {
 		docHits := byDoc[docID]
-		if len(docHits) == 0 {
-			continue
+		best := docHits[0].Score
+		for _, h := range docHits[1:] {
+			if better(h.Score, best) {
+				best = h.Score
+			}
 		}
 
-		// Merge chunks from same document
-		merged := p.mergeChunks(docHits)
-
-		// Filter boilerplate
-		cleaned := p.filterBoilerplate(merged)
-
-		// Calculate average score
-		var totalScore float64
-		for _, h := range docHits {
-			totalScore += h.Score
+		excerpts := p.buildExcerpts(docHits)
+		texts := make([]string, len(excerpts))
+		for i, e := range excerpts {
+			texts[i] = e.Text
 		}
-		avgScore := totalScore / float64(len(docHits))
 
 		result := ProcessedResult{
 			DocumentID: docID,
 			Path:       docHits[0].Path,
 			Title:      docHits[0].Title,
-			Content:    cleaned,
-			Score:      avgScore,
+			Content:    strings.Join(texts, "\n\n"),
+			Score:      best,
 			ChunkCount: len(docHits),
 			Metadata:   docHits[0].Metadata,
 			Source: SourceInfo{
 				File: extractFilename(docHits[0].Path),
 			},
+			Excerpts: excerpts,
+			Kind:     docHits[0].Kind,
 		}
-
-		// Extract page number if available in metadata
 		if page, ok := docHits[0].Metadata["page"]; ok {
-			if p, err := parseInt(page); err == nil {
-				result.Source.Page = p
+			if pg, err := parseInt(page); err == nil {
+				result.Source.Page = pg
 			}
 		}
-
+		if section, ok := docHits[0].Metadata["section"]; ok {
+			result.Source.Section = section
+		}
 		results = append(results, result)
 	}
 
-	// Sort by score (best first)
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Score < results[j].Score // BM25 scores are negative, lower is better
+	// Best first. Stable, so equal scores keep the searcher's order.
+	sort.SliceStable(results, func(i, j int) bool {
+		return better(results[i].Score, results[j].Score)
 	})
 
 	return results
 }
 
-// mergeChunks combines adjacent or overlapping chunks from the same document.
+// buildExcerpts sorts one document's hits by position and merges runs of
+// consecutive passages. Repeated hits for the same passage are kept once.
+func (p *ResultProcessor) buildExcerpts(hits []SearchHit) []Excerpt {
+	sorted := make([]SearchHit, 0, len(hits))
+	seen := map[string]bool{}
+	for _, h := range hits {
+		if seen[h.ChunkID] && h.ChunkID != "" {
+			continue
+		}
+		seen[h.ChunkID] = true
+		sorted = append(sorted, h)
+	}
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].ChunkIndex < sorted[j].ChunkIndex })
+
+	var out []Excerpt
+	var run []SearchHit
+	flush := func() {
+		if len(run) == 0 {
+			return
+		}
+		e := Excerpt{Start: run[0].ChunkIndex, End: run[len(run)-1].ChunkIndex}
+		parts := make([]string, len(run))
+		for i, h := range run {
+			e.ChunkIDs = append(e.ChunkIDs, h.ChunkID)
+			parts[i] = p.cleanPassage(h)
+		}
+		e.TurnStart, e.TurnEnd = run[0].TurnStart, run[len(run)-1].TurnEnd
+		e.TsStart, e.TsEnd = run[0].TsStart, run[len(run)-1].TsEnd
+		if run[0].Kind == DocumentKindConversation {
+			// Conversation passages do not overlap: neighbours are joined
+			// exactly as the transcript joins them.
+			chunks := make([]Chunk, len(run))
+			for i, h := range run {
+				chunks[i] = Chunk{Content: parts[i], StartChar: h.StartChar, EndChar: h.EndChar}
+			}
+			e.Text = JoinPassages(chunks)
+		} else {
+			// Document passages overlap by up to 100 characters.
+			e.Text = removeOverlaps(parts)
+		}
+		out = append(out, e)
+		run = nil
+	}
+	for _, h := range sorted {
+		if len(run) > 0 && h.ChunkIndex != run[len(run)-1].ChunkIndex+1 {
+			flush()
+		}
+		run = append(run, h)
+	}
+	flush()
+	return out
+}
+
+// cleanPassage applies the boilerplate filter only where it belongs (B5):
+// PDF text, which really does carry page numbers and download banners. It
+// never touches a conversation -- a turn whose only content is "8443" is the
+// answer, not a page number -- or any other document type.
+func (p *ResultProcessor) cleanPassage(h SearchHit) string {
+	if h.Kind == DocumentKindConversation {
+		return h.Snippet
+	}
+	if h.MimeType == "application/pdf" || strings.HasSuffix(strings.ToLower(h.Path), ".pdf") {
+		return p.filterBoilerplate(h.Snippet)
+	}
+	return h.Snippet
+}
+
+// mergeChunks combines the passages of one document into a single text. Kept
+// for callers outside the package that relied on it; it now merges only true
+// neighbours (see buildExcerpts).
 func (p *ResultProcessor) mergeChunks(hits []SearchHit) string {
-	if len(hits) == 0 {
-		return ""
+	ex := p.buildExcerpts(hits)
+	parts := make([]string, len(ex))
+	for i, e := range ex {
+		parts[i] = e.Text
 	}
-	if len(hits) == 1 {
-		return hits[0].Snippet
-	}
-
-	// Sort by chunk position (if available in metadata)
-	sortedHits := make([]SearchHit, len(hits))
-	copy(sortedHits, hits)
-	sort.Slice(sortedHits, func(i, j int) bool {
-		posI := getChunkPosition(sortedHits[i])
-		posJ := getChunkPosition(sortedHits[j])
-		return posI < posJ
-	})
-
-	// Merge with overlap detection
-	var parts []string
-	for _, hit := range sortedHits {
-		parts = append(parts, hit.Snippet)
-	}
-
-	return removeOverlaps(parts)
+	return strings.Join(parts, "\n\n")
 }
 
 // removeOverlaps merges text parts by detecting and removing overlapping content.

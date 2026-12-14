@@ -138,6 +138,9 @@ func (s *Service) search(ctx context.Context, req SearchRequest) (map[string]int
 			return nil, ErrSemanticUnavailable
 		}
 		result, err := s.semantic.Search(ctx, req.Query, s.semanticOpts(req))
+		if err == nil {
+			err = s.deliverSemantic(ctx, result)
+		}
 		if err != nil {
 			// A model change is not a transient failure and no retry can clear
 			// it. Returning an error here would tell a CLI user their knowledge
@@ -160,6 +163,9 @@ func (s *Service) search(ctx context.Context, req SearchRequest) (map[string]int
 		if err != nil {
 			return nil, fmt.Errorf("fts5 search failed: %w", err)
 		}
+		if result.Results, err = s.deliverHits(ctx, result.Results); err != nil {
+			return nil, err
+		}
 		if req.Raw {
 			return map[string]interface{}{
 				"results":     result.Results,
@@ -173,10 +179,16 @@ func (s *Service) search(ctx context.Context, req SearchRequest) (map[string]int
 		return processFTS5Result(result, SearchModeFTS5), nil
 
 	default:
-		// Hybrid: RRF fusion over lexical and (when available) semantic.
-		result, err := s.hybrid.Search(ctx, req.Query, s.hybridOpts(req))
+		// Hybrid: RRF fusion over lexical and (when available) semantic, with
+		// the same fallback ladder the MCP server uses (B12, issue #100): a
+		// query whose words do not all appear in one passage is relaxed
+		// rather than answered with nothing.
+		result, err := s.hybrid.SearchWithFallback(ctx, req.Query, s.hybridOpts(req))
 		if err != nil {
 			return nil, fmt.Errorf("hybrid search failed: %w", err)
+		}
+		if result.Results, err = s.deliverHits(ctx, result.Results); err != nil {
+			return nil, err
 		}
 		if req.Raw {
 			return withDegradedNote(map[string]interface{}{
@@ -228,6 +240,9 @@ func (s *Service) lexicalFallback(ctx context.Context, req SearchRequest, note s
 	result, err := s.searcher.Search(ctx, req.Query, s.ftsOpts(req))
 	if err != nil {
 		return nil, fmt.Errorf("fts5 search failed: %w", err)
+	}
+	if result.Results, err = s.deliverHits(ctx, result.Results); err != nil {
+		return nil, err
 	}
 
 	var out map[string]interface{}
@@ -454,4 +469,61 @@ func processFTS5Result(result *kb.SearchResult, mode string) map[string]interfac
 		"search_mode": mode,
 		"processed":   true,
 	}
+}
+
+// deliverHits runs CLI search hits through the handover pipeline (phase 1:
+// one exit path). The CLI keeps its v2 response shape and has no size budget,
+// but a policy filter (phase 3) and the handover log (phase 2) see its text
+// exactly as they see the MCP tools'. A hit the policy removes is dropped.
+func (s *Service) deliverHits(ctx context.Context, hits []kb.SearchHit) ([]kb.SearchHit, error) {
+	if len(hits) == 0 {
+		return hits, nil
+	}
+	h := &Handover{Tool: "cli:kb search", NoBudget: true}
+	for _, hit := range hits {
+		h.Passages = append(h.Passages, passageFromHit(hit))
+	}
+	h, err := s.Deliver(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	text := make(map[string]string, len(h.Passages))
+	for _, p := range h.Passages {
+		text[p.ID] = p.Text
+	}
+	out := make([]kb.SearchHit, 0, len(hits))
+	for _, hit := range hits {
+		t, ok := text[hit.ChunkID]
+		if !ok {
+			continue
+		}
+		hit.Snippet = t
+		out = append(out, hit)
+	}
+	return out, nil
+}
+
+// deliverSemantic is deliverHits for raw semantic results.
+func (s *Service) deliverSemantic(ctx context.Context, res *kb.SemanticSearchResult) error {
+	hits := make([]kb.SearchHit, len(res.Results))
+	for i, r := range res.Results {
+		hits[i] = r.ToSearchHit()
+	}
+	delivered, err := s.deliverHits(ctx, hits)
+	if err != nil {
+		return err
+	}
+	text := make(map[string]string, len(delivered))
+	for _, d := range delivered {
+		text[d.ChunkID] = d.Snippet
+	}
+	kept := res.Results[:0]
+	for _, r := range res.Results {
+		if t, ok := text[r.ChunkID]; ok {
+			r.Snippet = t
+			kept = append(kept, r)
+		}
+	}
+	res.Results = kept
+	return nil
 }

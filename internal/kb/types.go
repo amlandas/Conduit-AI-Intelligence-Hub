@@ -22,7 +22,34 @@ type Source struct {
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 	Error      string    `json:"error,omitempty"`
+
+	// Profile is "documents" (the default) or "chat". Chat readers run only in
+	// chat sources, so a .jsonl file in a documents folder is never parsed as
+	// a conversation (phase 1, AC-05). Additive JSON field.
+	Profile string `json:"profile,omitempty"`
 }
+
+// Source profiles.
+const (
+	SourceProfileDocuments = "documents"
+	SourceProfileChat      = "chat"
+)
+
+// Sync modes. "auto" and the legacy "watch" are refreshed on use by the MCP
+// server; "manual" is only ever synced by an explicit `conduit kb sync`.
+const (
+	SyncModeManual = "manual"
+	SyncModeAuto   = "auto"
+	SyncModeWatch  = "watch" // v2's schema default; treated exactly like auto
+)
+
+// IsAutoSyncMode reports whether a source in this mode is synced on use.
+func IsAutoSyncMode(mode string) bool {
+	return mode == SyncModeAuto || mode == SyncModeWatch
+}
+
+// DefaultChatPatterns are the files a chat source looks at.
+var DefaultChatPatterns = []string{"*.jsonl", "*.md", "*.markdown"}
 
 // AddSourceRequest contains parameters for adding a source.
 type AddSourceRequest struct {
@@ -31,6 +58,7 @@ type AddSourceRequest struct {
 	Patterns []string `json:"patterns,omitempty"`
 	Excludes []string `json:"excludes,omitempty"`
 	SyncMode string   `json:"sync_mode"`
+	Profile  string   `json:"profile,omitempty"` // "documents" (default) or "chat"
 }
 
 // UpdateSourceRequest contains parameters for updating a source.
@@ -62,6 +90,18 @@ type SyncResult struct {
 	// into the same index is refused. Empty in every other case. Additive field,
 	// safe for existing consumers of this JSON.
 	ModelMismatch string `json:"model_mismatch,omitempty"`
+
+	// Skipped lists files a chat source looked at but could not read as a
+	// conversation, each with the reason (phase 1, B7). A skip is not an
+	// error: the sync still succeeds.
+	Skipped []SyncError `json:"skipped,omitempty"`
+
+	// SkippedLines counts chat-log lines no reader could parse (AC-03).
+	SkippedLines int `json:"skipped_lines,omitempty"`
+
+	// FilesRead counts files whose content was read. A file whose size and
+	// modified time match the index is not read at all (AC-30).
+	FilesRead int `json:"files_read"`
 }
 
 // SyncError represents an error during sync.
@@ -83,7 +123,21 @@ type Document struct {
 	Hash       string            `json:"hash"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
 	ChunkCount int               `json:"chunk_count"`
+
+	// Phase 1 fields. Kind is "document" or "conversation"; the rest are set
+	// only for conversations.
+	Kind      string    `json:"kind,omitempty"`
+	Origin    string    `json:"origin,omitempty"` // which reader made it: claude-code, jsonl, markdown-chat
+	StartedAt time.Time `json:"started_at,omitempty"`
+	EndedAt   time.Time `json:"ended_at,omitempty"`
+	TurnCount int       `json:"turn_count,omitempty"`
 }
+
+// Document kinds.
+const (
+	DocumentKindDocument     = "document"
+	DocumentKindConversation = "conversation"
+)
 
 // Chunk represents a searchable chunk of a document.
 type Chunk struct {
@@ -93,6 +147,15 @@ type Chunk struct {
 	StartChar int               `json:"start_char"`
 	EndChar   int               `json:"end_char"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
+
+	// Turn fields, set only on passages of a conversation. TurnPart is 0 for a
+	// passage of whole turns, and 1..n for the parts of one turn too long to
+	// fit a passage on its own.
+	TurnStart int       `json:"turn_start,omitempty"`
+	TurnEnd   int       `json:"turn_end,omitempty"`
+	TurnPart  int       `json:"turn_part,omitempty"`
+	TsStart   time.Time `json:"ts_start,omitempty"`
+	TsEnd     time.Time `json:"ts_end,omitempty"`
 }
 
 // ChunkOptions configures chunking behavior.
@@ -156,6 +219,23 @@ type SearchHit struct {
 	Rank int `json:"rank,omitempty"`
 
 	Metadata map[string]string `json:"metadata,omitempty"`
+
+	// Phase 1: where the passage sits and when it is from. Every search path
+	// fills these from the index so the hit can be printed with a position and
+	// a date, and so the prompt-ready processor can merge only true
+	// neighbours. All additive JSON fields.
+	ChunkIndex int       `json:"chunk_index"`
+	ChunkTotal int       `json:"chunk_total,omitempty"` // passages in the document
+	Kind       string    `json:"kind,omitempty"`
+	MimeType   string    `json:"mime_type,omitempty"`
+	TurnStart  int       `json:"turn_start,omitempty"`
+	TurnEnd    int       `json:"turn_end,omitempty"`
+	TurnPart   int       `json:"turn_part,omitempty"`
+	TsStart    time.Time `json:"ts_start,omitempty"`
+	TsEnd      time.Time `json:"ts_end,omitempty"`
+	ModifiedAt time.Time `json:"modified_at,omitempty"`
+	StartChar  int       `json:"start_char,omitempty"`
+	EndChar    int       `json:"end_char,omitempty"`
 }
 
 // IngestionJob represents a job for the ingestion pipeline.

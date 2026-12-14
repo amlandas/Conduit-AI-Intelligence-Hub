@@ -153,6 +153,8 @@ func TestIssue97_ToolSchemasUnchanged(t *testing.T) {
 		ToolSearch: true, ToolLexicalSearch: true, ToolSearchWithContext: true,
 		ToolListSources: true, ToolGetDocument: true, ToolStats: true,
 		ToolKAGQuery: true,
+		// Phase 1 added these two deliberately (design, AC-37).
+		ToolRecall: true, ToolGetPassages: true,
 	}
 	for _, tool := range tools.Tools {
 		if !want[tool.Name] {

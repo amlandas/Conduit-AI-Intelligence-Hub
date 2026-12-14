@@ -42,6 +42,7 @@ Everything lives under the data directory, `~/.conduit` by default:
 | `~/.conduit/models/` | Downloaded GGUF embedding models. |
 | `~/.conduit/query-shape.jsonl` | Local query-shape log (see below). |
 | `~/.conduit/backups/` | Default destination for `conduit backup`. |
+| `~/.conduit/sync-on-use.lock`, `sync-on-use.json` | Sync-on-use lock and last-check stamp (phase 1). |
 
 The binary is installed to `~/.local/bin/conduit` by default.
 
@@ -178,8 +179,19 @@ kb:
   max_file_size: 104857600    # 100 MB; larger files are skipped
   chunk_size: 1000            # characters per chunk
   chunk_overlap: 100          # overlap between adjacent chunks
-  watch_debounce: 500ms       # debounce for auto-sync sources
+  watch_debounce: 500ms       # unused (no file watcher exists)
+  sync_interval: 60s          # sync on use: how often, at most, the MCP server
+                              # checks auto sources for changed files.
+                              # 0s = every tool call; negative = off
+  chat:
+    tool_results: head        # chat sources: head (first 500 chars + marker),
+                              # full, or none
 ```
+
+Sync on use takes a lock file, `sync-on-use.lock`, in the data directory, so
+two MCP servers on one knowledge base never sync at once; the other keeps
+serving. `sync-on-use.json` records when the last check finished. Both are
+safe to delete when no Conduit process is running.
 
 Chunk size is a retrieval trade-off, not a performance knob. Smaller chunks
 give more precise hits and less surrounding context; larger chunks give the AI

@@ -136,6 +136,10 @@ func newKBMCPServer(cfg *config.Config) (*mcpserver.Server, *kbservice.Service, 
 		GraphMaxHops:    cfg.KB.KAG.Graph.MaxHops,
 		QueryLogDir:     cfg.DataDir,
 		QueryLogEnabled: cfg.Telemetry.LocalQueryLog,
+		Service:         svc,
+		// Sync on use (phase 1): a negative kb.sync_interval turns it off.
+		AutoSync:     cfg.KB.SyncInterval >= 0,
+		SyncInterval: cfg.KB.SyncInterval,
 	})
 
 	return server, svc, nil

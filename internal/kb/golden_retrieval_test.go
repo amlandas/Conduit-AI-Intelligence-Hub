@@ -321,13 +321,17 @@ func TestGolden_MMRReordersFinalRanking(t *testing.T) {
 		t.Fatalf("Search: %v", err)
 	}
 
+	// Phase 1 (B3/B4) moved this order DELIBERATELY. MMR measures diversity
+	// on hit text, and hits now carry the whole passage instead of a
+	// 300-character window around the first match, so the similarity it sees
+	// changed. Before phase 1 the order was 01, 03, 02, 02, 03, 01.
 	wantOrder := []string{
 		"01-gettysburg-address",
-		"03-moby-dick-loomings", // promoted by MMR: least similar snippet
-		"02-declaration-preamble",
+		"03-moby-dick-loomings", // promoted by MMR: least similar passage
+		"01-gettysburg-address",
 		"02-declaration-preamble",
 		"03-moby-dick-loomings",
-		"01-gettysburg-address",
+		"02-declaration-preamble",
 	}
 	if got := docIDs(res.Results); !equalStrings(got, wantOrder) {
 		t.Fatalf("MMR ordering for 'people':\n got %v\nwant %v", got, wantOrder)
@@ -464,7 +468,11 @@ func TestGolden_SearchFiltersAndPagination(t *testing.T) {
 		}
 	})
 
-	t.Run("highlighted snippets are windowed around the first match", func(t *testing.T) {
+	// Phase 1 (B4) replaced this pin on purpose. It used to assert that a
+	// highlighted snippet was a 20-character window around the first match --
+	// exactly the behaviour that hid details later in a passage. A hit now
+	// carries the whole stored passage whatever Highlight and ContextLen say.
+	t.Run("snippets are the whole stored passage", func(t *testing.T) {
 		res, err := gi.Searcher.Search(ctx, "lantern", SearchOptions{Limit: 1, Highlight: true, ContextLen: 20})
 		if err != nil {
 			t.Fatalf("Search: %v", err)
@@ -476,9 +484,10 @@ func TestGolden_SearchFiltersAndPagination(t *testing.T) {
 		if !strings.Contains(strings.ToLower(snippet), "lantern") {
 			t.Errorf("snippet does not contain the query term: %q", snippet)
 		}
-		// ContextLen 20 gives 20 chars either side of the match plus the term.
-		if len(snippet) > 120 {
-			t.Errorf("snippet is longer than the requested context window: %d chars", len(snippet))
+		var stored string
+		gi.DB.QueryRow(`SELECT content FROM kb_chunks WHERE chunk_id = ?`, res.Results[0].ChunkID).Scan(&stored)
+		if snippet != stored {
+			t.Errorf("snippet (%d chars) is not the stored passage (%d chars)", len(snippet), len(stored))
 		}
 	})
 }

@@ -336,8 +336,12 @@ func TestToolDescriptionsCarriedOverVerbatim(t *testing.T) {
 		ToolSearch: "Search the knowledge base for relevant documents using hybrid search (FTS5 keyword matching + semantic similarity when available). Use short keyword phrases for best results. " +
 			"Every hit prints a 'document_id:' line -- pass that value to kb_get_document to read the whole document.",
 		ToolListSources: "List all knowledge base sources with their IDs, paths, document counts, and sync status. Use this to discover available sources before searching or filtering.",
+		// Phase 1 (B8) appended ONE sentence, deliberately: large documents
+		// now come back a page at a time, and the client must know how to
+		// continue. The first two sentences are unchanged.
 		ToolGetDocument: "Retrieve the full content of a specific document. Supply exactly one of document_id or path. " +
-			"Flow: run kb_search (or kb_lexical_search / kb_search_with_context), copy the 'document_id:' value printed under the hit you want, then pass it here.",
+			"Flow: run kb_search (or kb_lexical_search / kb_search_with_context), copy the 'document_id:' value printed under the hit you want, then pass it here. " +
+			"A document over 20,000 characters returns its first 20,000 and a notice naming the kb_get_passages call that continues it.",
 		ToolStats:             "Get knowledge base statistics including source counts, document counts, chunk counts, and search capability status.",
 		ToolSearchWithContext: "Search with processed, prompt-ready results. Returns merged chunks from same documents, filters boilerplate, and provides citation-ready source information. Best for RAG use cases.",
 		ToolKAGQuery:          "Query the knowledge graph for entities and their relationships. Use for multi-hop reasoning, aggregation queries, or finding connections between concepts. Complements RAG search with structured entity lookups.",
@@ -688,6 +692,9 @@ func TestToolSchemasAreFrozen(t *testing.T) {
 		ToolGetDocument: {"document_id", "path"},
 		ToolStats:       {"source_id"},
 		ToolKAGQuery:    {"query", "entities", "include_relations", "max_hops", "limit", "source_id"},
+		// Phase 1: two new tools, frozen from their first release.
+		ToolRecall:      {"query", "limit", "document_id", "since", "until", "context", "max_chars"},
+		ToolGetPassages: {"passage_id", "before", "after", "document_id", "from_turn", "to_turn", "start", "count", "max_chars"},
 	}
 
 	for _, tool := range res.Tools {

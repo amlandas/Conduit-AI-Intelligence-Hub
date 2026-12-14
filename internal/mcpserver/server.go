@@ -19,11 +19,13 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rs/zerolog"
 
 	"github.com/simpleflo/conduit/internal/kb"
+	"github.com/simpleflo/conduit/internal/kbservice"
 	"github.com/simpleflo/conduit/internal/observability"
 	"github.com/simpleflo/conduit/internal/querylog"
 )
@@ -58,6 +60,13 @@ type Server struct {
 
 	// graphMaxHops is the configured traversal budget for kag_query.
 	graphMaxHops int
+
+	// svc is the library every handler answers through (phase 1: the
+	// handover pipeline, recall and passage reads live there).
+	svc *kbservice.Service
+
+	// autoSync refreshes auto sources on use; nil when sync on use is off.
+	autoSync *kbservice.AutoSyncer
 }
 
 // Options configures optional server behavior.
@@ -78,6 +87,19 @@ type Options struct {
 
 	// QueryLogEnabled mirrors telemetry.local_query_log.
 	QueryLogEnabled bool
+
+	// Service is the knowledge base the handlers answer through. When nil, a
+	// service is attached over db and hybrid (tests).
+	Service *kbservice.Service
+
+	// AutoSync turns on sync on use: a check for changed files in sources
+	// set to auto when the server starts and when a tool is called, at most
+	// once per SyncInterval (0 = every call). A tool call never waits for it.
+	AutoSync     bool
+	SyncInterval time.Duration
+
+	// NoStartupSync skips the check at start (tests that count syncs).
+	NoStartupSync bool
 }
 
 // New creates a KB MCP server with default options.
@@ -119,6 +141,17 @@ func NewWithOptions(db *sql.DB, hybrid *kb.HybridSearcher, opts Options) *Server
 		logger:   observability.Logger("kb.mcp"),
 	}
 
+	s.svc = opts.Service
+	if s.svc == nil {
+		s.svc = kbservice.Attach(db, hybrid)
+	}
+	if opts.AutoSync {
+		s.autoSync = s.svc.NewAutoSyncer(opts.SyncInterval)
+		if !opts.NoStartupSync {
+			s.autoSync.Touch()
+		}
+	}
+
 	s.graphMaxHops = opts.GraphMaxHops
 	if s.graphMaxHops <= 0 || s.graphMaxHops > kb.MaxGraphHops {
 		s.graphMaxHops = kb.MaxGraphHops
@@ -156,6 +189,29 @@ func NewWithOptions(db *sql.DB, hybrid *kb.HybridSearcher, opts Options) *Server
 	return s
 }
 
+// touch starts a sync-on-use check if one is due. Every tool handler calls it
+// first; it never blocks the call.
+func (s *Server) touch() {
+	if s.autoSync != nil {
+		s.autoSync.Touch()
+	}
+}
+
+// WaitSync waits for a running sync-on-use check to finish (tests, shutdown).
+func (s *Server) WaitSync() {
+	if s.autoSync != nil {
+		s.autoSync.Wait()
+	}
+}
+
+// SyncRuns is how many sync-on-use checks this server ran.
+func (s *Server) SyncRuns() int {
+	if s.autoSync == nil {
+		return 0
+	}
+	return s.autoSync.Runs()
+}
+
 // MCPServer exposes the underlying SDK server. It is primarily useful for
 // tests and for callers that need to attach a non-stdio transport.
 func (s *Server) MCPServer() *mcp.Server {
@@ -181,6 +237,11 @@ func (s *Server) Connect(ctx context.Context, t mcp.Transport) (*mcp.ServerSessi
 func (s *Server) Run(ctx context.Context) error {
 	s.logger.Info().Msg("KB MCP server starting")
 	defer func() { _ = s.queryLog.Close() }()
+	defer func() {
+		if s.autoSync != nil {
+			s.autoSync.Stop()
+		}
+	}()
 
 	err := s.mcp.Run(ctx, &mcp.StdioTransport{})
 	if isCleanShutdown(ctx, err) {

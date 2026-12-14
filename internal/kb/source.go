@@ -29,6 +29,8 @@ type SourceManager struct {
 	extractors  *ExtractorRegistry
 	logger      zerolog.Logger
 	maxFileSize int64 // Maximum file size to index (default 100MB)
+
+	chatOpts ChatReadOptions // what chat readers keep (tool results)
 }
 
 // NewSourceManager creates a new source manager.
@@ -41,7 +43,13 @@ func NewSourceManager(db *sql.DB) *SourceManager {
 		extractors:  NewExtractorRegistry(),
 		logger:      observability.Logger("kb.source"),
 		maxFileSize: 100 * 1024 * 1024, // Default 100MB
+		chatOpts:    DefaultChatReadOptions(),
 	}
+}
+
+// SetChatOptions sets what chat readers keep (kb.chat.tool_results).
+func (sm *SourceManager) SetChatOptions(opts ChatReadOptions) {
+	sm.chatOpts = opts.normalised()
 }
 
 // SetMaxFileSize sets the maximum file size for indexing.
@@ -78,10 +86,22 @@ func (sm *SourceManager) Add(ctx context.Context, req AddSourceRequest) (*Source
 		return nil, fmt.Errorf("resolve path: %w", err)
 	}
 
+	profile := req.Profile
+	switch profile {
+	case "", SourceProfileDocuments:
+		profile = SourceProfileDocuments
+	case SourceProfileChat:
+	default:
+		return nil, fmt.Errorf("unknown source profile %q (want %q or %q)", profile, SourceProfileDocuments, SourceProfileChat)
+	}
+
 	// Set defaults
 	patterns := req.Patterns
 	if len(patterns) == 0 {
 		patterns = DefaultPatterns
+		if profile == SourceProfileChat {
+			patterns = DefaultChatPatterns
+		}
 	}
 	excludes := req.Excludes
 	if len(excludes) == 0 {
@@ -107,6 +127,7 @@ func (sm *SourceManager) Add(ctx context.Context, req AddSourceRequest) (*Source
 		Status:    "active",
 		CreatedAt: time.Now(),
 		UpdatedAt: time.Now(),
+		Profile:   profile,
 	}
 
 	patternsJSON, _ := json.Marshal(source.Patterns)
@@ -114,10 +135,10 @@ func (sm *SourceManager) Add(ctx context.Context, req AddSourceRequest) (*Source
 
 	_, err = sm.db.ExecContext(ctx, `
 		INSERT INTO kb_sources
-		(source_id, path, name, type, patterns, excludes, sync_mode, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+		(source_id, path, name, type, patterns, excludes, sync_mode, status, created_at, updated_at, profile)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), ?)
 	`, source.SourceID, source.Path, source.Name, source.Type,
-		string(patternsJSON), string(excludesJSON), source.SyncMode, source.Status)
+		string(patternsJSON), string(excludesJSON), source.SyncMode, source.Status, source.Profile)
 
 	if err != nil {
 		return nil, fmt.Errorf("insert source: %w", err)
@@ -215,7 +236,8 @@ func (sm *SourceManager) Remove(ctx context.Context, sourceID string) (*RemoveRe
 func (sm *SourceManager) List(ctx context.Context) ([]*Source, error) {
 	rows, err := sm.db.QueryContext(ctx, `
 		SELECT source_id, path, name, type, patterns, excludes, sync_mode, status,
-		       last_sync, doc_count, chunk_count, size_bytes, created_at, updated_at, error
+		       last_sync, doc_count, chunk_count, size_bytes, created_at, updated_at, error,
+		       COALESCE(profile, 'documents')
 		FROM kb_sources
 		ORDER BY name
 	`)
@@ -235,7 +257,7 @@ func (sm *SourceManager) List(ctx context.Context) ([]*Source, error) {
 			&src.SourceID, &src.Path, &src.Name, &src.Type,
 			&patterns, &excludes, &src.SyncMode, &src.Status,
 			&lastSync, &src.DocCount, &src.ChunkCount, &src.SizeBytes,
-			&createdAt, &updatedAt, &errorMsg,
+			&createdAt, &updatedAt, &errorMsg, &src.Profile,
 		)
 		if err != nil {
 			continue
@@ -270,7 +292,8 @@ func (sm *SourceManager) List(ctx context.Context) ([]*Source, error) {
 func (sm *SourceManager) Get(ctx context.Context, sourceID string) (*Source, error) {
 	row := sm.db.QueryRowContext(ctx, `
 		SELECT source_id, path, name, type, patterns, excludes, sync_mode, status,
-		       last_sync, doc_count, chunk_count, size_bytes, created_at, updated_at, error
+		       last_sync, doc_count, chunk_count, size_bytes, created_at, updated_at, error,
+		       COALESCE(profile, 'documents')
 		FROM kb_sources
 		WHERE source_id = ?
 	`, sourceID)
@@ -284,7 +307,7 @@ func (sm *SourceManager) Get(ctx context.Context, sourceID string) (*Source, err
 		&src.SourceID, &src.Path, &src.Name, &src.Type,
 		&patterns, &excludes, &src.SyncMode, &src.Status,
 		&lastSync, &src.DocCount, &src.ChunkCount, &src.SizeBytes,
-		&createdAt, &updatedAt, &errorMsg,
+		&createdAt, &updatedAt, &errorMsg, &src.Profile,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("source not found: %s", sourceID)
@@ -349,23 +372,34 @@ func (sm *SourceManager) SyncWithOptions(ctx context.Context, sourceID string, o
 			Msg("rebuild vectors requested - will re-index all documents")
 	}
 
-	// Get existing documents for this source
-	existingDocs := make(map[string]string) // path -> hash
+	// Get existing documents for this source. Size and modified time let an
+	// unchanged file be skipped without reading it at all (AC-30); the hash
+	// catches a file that was touched but not changed.
+	type existingDoc struct {
+		hash     string
+		size     int64
+		modified string
+		meta     string
+	}
+	existingDocs := make(map[string]existingDoc)
 	rows, err := sm.db.QueryContext(ctx, `
-		SELECT path, hash FROM kb_documents WHERE source_id = ?
+		SELECT path, COALESCE(hash, ''), COALESCE(size, 0), COALESCE(modified_at, ''), COALESCE(metadata, '')
+		FROM kb_documents WHERE source_id = ?
 	`, sourceID)
 	if err != nil {
 		return nil, fmt.Errorf("query existing docs: %w", err)
 	}
 	for rows.Next() {
-		var path, hash string
-		rows.Scan(&path, &hash)
-		existingDocs[path] = hash
+		var path string
+		var ed existingDoc
+		rows.Scan(&path, &ed.hash, &ed.size, &ed.modified, &ed.meta)
+		existingDocs[path] = ed
 	}
 	rows.Close()
 
 	// Track processed files
 	processedFiles := make(map[string]bool)
+	isChat := source.Profile == SourceProfileChat
 
 	// Walk the source directory
 	err = filepath.WalkDir(source.Path, func(path string, d fs.DirEntry, err error) error {
@@ -389,8 +423,37 @@ func (sm *SourceManager) SyncWithOptions(ctx context.Context, sourceID string, o
 			return nil
 		}
 
-		sm.logger.Info().Str("path", path).Msg("file matched pattern")
 		processedFiles[path] = true
+		existing, exists := existingDocs[path]
+
+		// Unchanged size and modified time: nothing to read. A chat log read
+		// with different tool-result settings is re-read, since what it
+		// stores changes.
+		settingsChanged := isChat && strings.EqualFold(filepath.Ext(path), ".jsonl") && exists &&
+			storedToolResults(existing.meta) != sm.chatOpts.ToolResults
+		if exists && !opts.RebuildVectors && !settingsChanged {
+			if info, ierr := d.Info(); ierr == nil &&
+				info.Size() == existing.size && FormatModTime(info.ModTime()) == existing.modified {
+				return nil
+			}
+		}
+
+		// A chat source reads .jsonl and Markdown files as conversations
+		// first. A .jsonl file that no reader recognises is reported and
+		// skipped; a Markdown file that is not a transcript is indexed as an
+		// ordinary document, below.
+		if isChat && isChatCandidate(path) {
+			handled, cerr := sm.syncChatFile(ctx, source, path, existing.hash, exists, opts, result)
+			if cerr != nil {
+				result.Errors = append(result.Errors, SyncError{Path: path, Message: cerr.Error()})
+				return nil
+			}
+			if handled {
+				return nil
+			}
+		}
+
+		sm.logger.Debug().Str("path", path).Msg("file matched pattern")
 
 		// Read file content
 		content, metadata, err := sm.readFile(path)
@@ -399,13 +462,16 @@ func (sm *SourceManager) SyncWithOptions(ctx context.Context, sourceID string, o
 			result.Errors = append(result.Errors, SyncError{Path: path, Message: err.Error()})
 			return nil
 		}
-		sm.logger.Info().Str("path", path).Int("content_len", len(content)).Msg("file read successfully")
+		result.FilesRead++
 
-		// Clean content BEFORE chunking and embedding
-		// This removes boilerplate, fixes OCR errors, and normalizes text
+		// Clean content BEFORE chunking and embedding. Code files skip the
+		// cleaner: it trims every line and collapses spaces, which destroys
+		// indentation (B11). Chats never reach this path.
 		contentType := DetectContentType(path)
 		originalLen := len(content)
-		content = sm.cleaner.Clean(content, contentType)
+		if contentType != ContentTypeCode {
+			content = sm.cleaner.Clean(content, contentType)
+		}
 
 		// For PDFs, also detect and remove repeated headers/footers
 		if contentType == ContentTypePDF {
@@ -424,11 +490,10 @@ func (sm *SourceManager) SyncWithOptions(ctx context.Context, sourceID string, o
 		// This ensures boilerplate changes don't trigger re-indexing
 		hash := sm.hashContent(content)
 
-		// Check if document needs update
-		// Skip hash check if RebuildVectors is requested (force re-indexing)
-		existingHash, exists := existingDocs[path]
-		if exists && existingHash == hash && !opts.RebuildVectors {
-			// No change and not forcing rebuild
+		// Same content, new modified time: record the new time so the next
+		// sync can skip the read, and index nothing.
+		if exists && existing.hash == hash && !opts.RebuildVectors {
+			sm.indexer.touchDocument(ctx, sm.documentID(path), metadata.Size, metadata.ModifiedAt)
 			return nil
 		}
 		// Create document
@@ -442,6 +507,7 @@ func (sm *SourceManager) SyncWithOptions(ctx context.Context, sourceID string, o
 			ModifiedAt: metadata.ModifiedAt,
 			Hash:       hash,
 			Metadata:   metadata.Extra,
+			Kind:       DocumentKindDocument,
 		}
 
 		// Chunk content using smart chunking based on file type
@@ -451,7 +517,7 @@ func (sm *SourceManager) SyncWithOptions(ctx context.Context, sourceID string, o
 		})
 
 		// Index document
-		if err := sm.indexer.Index(ctx, doc, chunks); err != nil {
+		if err := sm.indexer.IndexWith(ctx, doc, chunks, opts.RebuildVectors); err != nil {
 			sm.logger.Error().Err(err).Str("path", path).Msg("failed to index document")
 			result.Errors = append(result.Errors, SyncError{Path: path, Message: err.Error()})
 			return nil
@@ -507,6 +573,182 @@ func (sm *SourceManager) SyncWithOptions(ctx context.Context, sourceID string, o
 		Msg("sync completed")
 
 	return result, nil
+}
+
+// isChatCandidate reports whether a chat source should try to read path as a
+// conversation.
+func isChatCandidate(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jsonl", ".md", ".markdown":
+		return true
+	}
+	return false
+}
+
+// syncChatFile reads one file of a chat source as a conversation and indexes
+// it. It returns handled=false when the file is Markdown but not a transcript,
+// so the caller indexes it as an ordinary document.
+func (sm *SourceManager) syncChatFile(ctx context.Context, source *Source, path, oldHash string, exists bool, opts *SyncOptions, result *SyncResult) (bool, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return true, err
+	}
+	if info.Size() > sm.maxFileSize {
+		return true, fmt.Errorf("file too large: %d bytes (max %d)", info.Size(), sm.maxFileSize)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return true, err
+	}
+	result.FilesRead++
+
+	conv, err := ReadChatFile(path, data, sm.chatOpts)
+	if errors.Is(err, ErrNotAChat) {
+		if strings.EqualFold(filepath.Ext(path), ".jsonl") {
+			result.Skipped = append(result.Skipped, SyncError{Path: path, Message: err.Error()})
+			// It was indexed as a conversation before and no longer reads as
+			// one: remove the stale copy rather than keep serving it.
+			if exists {
+				if derr := sm.indexer.Delete(ctx, sm.documentID(path)); derr == nil {
+					result.Deleted++
+				}
+			}
+			return true, nil
+		}
+		// Markdown that is not a transcript: an ordinary document. The caller
+		// reads it through the extractor and counts that read; count this
+		// file once.
+		result.FilesRead--
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	result.SkippedLines += conv.SkippedLines
+
+	// The hash covers the bytes and the reader settings, so changing what is
+	// kept of tool results re-indexes the thread.
+	hash := sm.hashContent(string(data) + "\x00tool_results=" + sm.chatOpts.ToolResults)
+	if exists && oldHash == hash && !opts.RebuildVectors {
+		sm.indexer.touchDocument(ctx, sm.documentID(path), info.Size(), info.ModTime())
+		return true, nil
+	}
+
+	docID := sm.documentID(path)
+	title := conv.Title
+	if title == "" {
+		title = filepath.Base(path)
+	}
+	meta := map[string]string{}
+	for k, v := range conv.Meta {
+		meta[k] = v
+	}
+	if strings.EqualFold(filepath.Ext(path), ".jsonl") {
+		meta["chat_tool_results"] = sm.chatOpts.ToolResults
+	}
+	doc := &Document{
+		DocumentID: docID,
+		SourceID:   source.SourceID,
+		Path:       path,
+		Title:      title,
+		MimeType:   sm.detectMimeType(path),
+		Size:       info.Size(),
+		ModifiedAt: info.ModTime(),
+		Hash:       hash,
+		Metadata:   meta,
+		Kind:       DocumentKindConversation,
+		Origin:     conv.Origin,
+		TurnCount:  len(conv.Turns),
+	}
+	if len(conv.Turns) > 0 {
+		doc.StartedAt = firstTime(conv.Turns)
+		doc.EndedAt = lastTime(conv.Turns)
+	}
+	chunks := PackTurns(docID, conv, 1000)
+	if err := sm.indexer.IndexWith(ctx, doc, chunks, opts.RebuildVectors); err != nil {
+		return true, err
+	}
+	if exists {
+		result.Updated++
+	} else {
+		result.Added++
+	}
+	return true, nil
+}
+
+// AutoSyncReport summarises one sync-on-use pass.
+type AutoSyncReport struct {
+	SourcesSynced int
+	Added         int
+	Updated       int
+	Deleted       int
+	Errors        int
+}
+
+// AutoSync syncs every active source whose sync mode is auto (or the legacy
+// watch). Manual sources are never touched (AC-31). Unchanged files cost a
+// stat each and are not read.
+func (sm *SourceManager) AutoSync(ctx context.Context) (*AutoSyncReport, error) {
+	sources, err := sm.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	report := &AutoSyncReport{}
+	for _, src := range sources {
+		if src.Status != "active" || !IsAutoSyncMode(src.SyncMode) {
+			continue
+		}
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		res, err := sm.Sync(ctx, src.SourceID)
+		if err != nil {
+			report.Errors++
+			sm.logger.Debug().Err(err).Str("source_id", src.SourceID).Msg("sync on use failed")
+			continue
+		}
+		report.SourcesSynced++
+		report.Added += res.Added
+		report.Updated += res.Updated
+		report.Deleted += res.Deleted
+		report.Errors += len(res.Errors)
+	}
+	return report, nil
+}
+
+// SetSyncMode changes how a source is kept fresh: auto (synced on use) or
+// manual (only by an explicit sync).
+func (sm *SourceManager) SetSyncMode(ctx context.Context, sourceID, mode string) error {
+	switch mode {
+	case SyncModeAuto, SyncModeManual:
+	default:
+		return fmt.Errorf("unknown sync mode %q (want %q or %q)", mode, SyncModeAuto, SyncModeManual)
+	}
+	res, err := sm.db.ExecContext(ctx, `UPDATE kb_sources SET sync_mode = ?, updated_at = datetime('now') WHERE source_id = ?`, mode, sourceID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("source not found: %s", sourceID)
+	}
+	return nil
+}
+
+// storedToolResults reads the tool-result setting a chat was indexed with
+// from its metadata. A chat indexed before the key existed used the default.
+func storedToolResults(meta string) string {
+	for _, mode := range []string{ToolResultsHead, ToolResultsFull, ToolResultsNone} {
+		if strings.Contains(meta, `"chat_tool_results":"`+mode+`"`) {
+			return mode
+		}
+	}
+	return ToolResultsHead
+}
+
+// FormatModTime is how a file's modified time is stored and compared. It keeps
+// nanoseconds, so an edit within the same second still changes it.
+func FormatModTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02 15:04:05.000000000")
 }
 
 // SyncAll synchronizes all active sources.
