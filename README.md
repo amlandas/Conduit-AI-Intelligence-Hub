@@ -194,6 +194,14 @@ state honestly rather than pretending an empty graph is a no-match.
 | `kag_query` | Query the knowledge graph for entities and relationships. |
 | `kb_recall` | Search past conversations (chat sources added with `kb add --chat`). Exact turns with speaker, turn numbers and date. |
 | `kb_get_passages` | Read passages around a hit, a range of turns, or a page of a long document, without loading the whole file. |
+| `kb_sources_used` | List what Conduit handed to this client in this session: every search or read, with passage IDs, titles, paths and dates. |
+| `kb_check_answer` | Check a draft answer against the passages handed over: each sentence is quoted, facts match, facts differ, similar meaning, or not found. |
+
+Every response that hands out passage text starts with a stamp line, such as
+`[conduit handover h_01JF3K9Q2ZB7M4XA · 6 passages · cite a passage as [passage_id]]`,
+and is recorded in a local lineage log inside the knowledge base file.
+`conduit lineage list` shows what was handed to which client; the log itself
+never leaves the machine.
 
 The server is built on the official MCP Go SDK and negotiates spec revision
 2026-07-28, falling back to legacy revisions for older clients.

@@ -112,6 +112,29 @@ type Config struct {
 
 	// Telemetry holds local-only instrumentation settings.
 	Telemetry TelemetryConfig `mapstructure:"telemetry"`
+
+	// Lineage holds the handover log settings (phase 2).
+	Lineage LineageConfig `mapstructure:"lineage"`
+}
+
+// LineageConfig controls the handover log (phase 2): a local, hash-chained
+// record of every passage Conduit hands to an AI tool or prints from the CLI.
+//
+// It is on by default. It is local only, and seeing what was handed over is
+// the point. Off means nothing is written and no stamp line is shown.
+type LineageConfig struct {
+	// Enabled turns the log and the stamp line on (default true).
+	Enabled bool `mapstructure:"enabled"`
+
+	// KeepDays is how long handover entries are kept (default 90).
+	KeepDays int `mapstructure:"keep_days"`
+
+	// KeepTextDays is how long the exact sent text is kept (default 30).
+	// Removing a source purges its sent text at once.
+	KeepTextDays int `mapstructure:"keep_text_days"`
+
+	// LogQuery stores the query text with each entry (default true).
+	LogQuery bool `mapstructure:"log_query"`
 }
 
 // EmbedConfig selects the embedding provider and its transport settings.
@@ -465,6 +488,13 @@ func DefaultConfig() *Config {
 			// answers -- is multi-hop retrieval actually wanted? -- cannot be
 			// answered retroactively.
 			LocalQueryLog: true,
+		},
+
+		Lineage: LineageConfig{
+			Enabled:      true,
+			KeepDays:     90,
+			KeepTextDays: 30,
+			LogQuery:     true,
 		},
 	}
 }

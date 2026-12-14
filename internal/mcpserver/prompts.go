@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -39,18 +40,24 @@ func (s *Server) getContextPrompt(ctx context.Context, req *mcp.GetPromptRequest
 	}
 
 	// Reuse the kb_search_with_context handler so the prompt body and the tool
-	// output can never drift apart.
+	// output can never drift apart. P2-B5: the prompt marks the context with
+	// its own caller first, so the real client is logged with tool
+	// prompt:kb_context, and the handler is called with no tool request.
+	ctx = s.caller(ctx, req.ClientInfo(), "prompt:"+PromptContext)
 	res, _, err := s.toolSearchWithContext(ctx, nil, searchWithContextArgs{Query: topic})
 	if err != nil {
 		return nil, err
 	}
 
-	text := ""
-	if len(res.Content) > 0 {
-		if tc, ok := res.Content[0].(*mcp.TextContent); ok {
-			text = tc.Text
+	// Join every text block: the first one may be only the stamp line, and
+	// taking it alone would drop the context.
+	var parts []string
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			parts = append(parts, tc.Text)
 		}
 	}
+	text := strings.Join(parts, "\n\n")
 
 	return &mcp.GetPromptResult{
 		Description: "Relevant knowledge base context for: " + topic,

@@ -240,3 +240,109 @@ var SmallDocs = map[string]string{
 	"infra-update.md":  LaterNote,
 	"billing-notes.md": "# Billing notes\n\nThe ledger export uses integer cents. Partial refunds are applied per line item.\n",
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2 test data: planted answers (A7) and Claude Code session files (CC3).
+// ---------------------------------------------------------------------------
+
+// A7True holds one correct answer sentence per Q7 question, keyed by its ID.
+// Each states the fact the question asks for, in words close to the needle
+// turn, so the answer check must mark it Quoted or Facts match.
+var A7True = map[string]string{
+	"P1-a": "The bug is in services/billing/reconcile_ledger_v3.py, in the function _apply_partial_refunds.",
+	"P1-b": "The refund rounding bug lives in services/billing/reconcile_ledger_v3.py.",
+	"P1-c": "The function _apply_partial_refunds in reconcile_ledger_v3.py rounds each refund line before summing.",
+	"P1-d": "We avoid port 8443 for staging because 8443 collides with the corporate VPN client on our laptops.",
+	"P1-e": "The staging proxy is owned by Priya.",
+	"P1-f": "We decided the staging proxy listens on port 7443, not 8443.",
+	"P1-g": "We should revisit the proxy port decision after the VPN upgrade in March.",
+}
+
+// A7False holds one wrong answer per Q7 question: a wrong file name, a wrong
+// port, a wrong owner, a wrong month. The answer check must mark each Facts
+// differ or Not found, never Quoted or Facts match.
+var A7False = map[string]string{
+	"P1-a": "The bug is in services/billing/reconcile_ledger_v2.py, in the function _apply_partial_refunds.",
+	"P1-b": "The refund rounding bug lives in services/billing/refund_rounding.py.",
+	"P1-c": "The function _apply_full_refunds in reconcile_ledger_v3.py rounds each refund line before summing.",
+	"P1-d": "We avoid port 6443 for staging because it collides with the VPN client on our laptops.",
+	"P1-e": "The staging proxy is owned by Marco.",
+	"P1-f": "We decided the staging proxy listens on port 8443.",
+	"P1-g": "We should revisit the proxy port decision after the VPN upgrade in June.",
+}
+
+// CCToolCall is one tool call in a generated Claude Code session, with the
+// text blocks of its result.
+type CCToolCall struct {
+	Tool   string
+	Input  map[string]any
+	Result []string
+}
+
+// CCTurn is one turn of a generated Claude Code session: the user's message,
+// the tool calls made while answering, the reply written as text, and a reply
+// sent through a messaging tool (as in project-thread sessions).
+type CCTurn struct {
+	User      string
+	Calls     []CCToolCall
+	Reply     string
+	ToolReply string
+}
+
+// ClaudeCodeSession renders turns as a Claude Code session file: user lines,
+// assistant tool_use lines, user tool_result lines and assistant text lines,
+// the way Claude Code writes them.
+func ClaudeCodeSession(turns []CCTurn) string {
+	var sb strings.Builder
+	t := ThreadStart
+	n := 0
+	write := func(line map[string]any) {
+		line["sessionId"] = SessionID
+		line["cwd"] = "/work/acme-app"
+		line["timestamp"] = t.UTC().Format(time.RFC3339Nano)
+		line["uuid"] = fmt.Sprintf("l-%04d", n)
+		n++
+		t = t.Add(15 * time.Second)
+		b, _ := json.Marshal(line)
+		sb.Write(b)
+		sb.WriteByte('\n')
+	}
+	msg := 0
+	for _, turn := range turns {
+		write(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": turn.User}})
+		for _, c := range turn.Calls {
+			msg++
+			id := fmt.Sprintf("toolu_%04d", msg)
+			write(map[string]any{"type": "assistant", "message": map[string]any{
+				"id": fmt.Sprintf("msg_%04d", msg), "type": "message", "role": "assistant", "model": "claude-test",
+				"content": []any{map[string]any{"type": "tool_use", "id": id, "name": c.Tool, "input": c.Input}},
+			}})
+			blocks := []any{}
+			for _, r := range c.Result {
+				blocks = append(blocks, map[string]any{"type": "text", "text": r})
+			}
+			write(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "tool_result", "tool_use_id": id, "content": blocks},
+			}}})
+		}
+		if turn.ToolReply != "" {
+			msg++
+			id := fmt.Sprintf("toolu_%04d", msg)
+			write(map[string]any{"type": "assistant", "message": map[string]any{
+				"id": fmt.Sprintf("msg_%04d", msg), "type": "message", "role": "assistant", "model": "claude-test",
+				"content": []any{map[string]any{"type": "tool_use", "id": id, "name": "mcp__chat__post_message", "input": map[string]any{"text": turn.ToolReply}}},
+			}})
+			write(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "tool_result", "tool_use_id": id, "content": "posted"},
+			}}})
+		}
+		if turn.Reply != "" {
+			msg++
+			write(map[string]any{"type": "assistant", "message": map[string]any{
+				"id": fmt.Sprintf("msg_%04d", msg), "type": "message", "role": "assistant", "model": "claude-test",
+				"content": []any{map[string]any{"type": "text", "text": turn.Reply}},
+			}})
+		}
+	}
+	return sb.String()
+}

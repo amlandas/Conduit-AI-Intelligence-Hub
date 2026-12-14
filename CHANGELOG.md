@@ -18,6 +18,62 @@ the search engine ignored, and path protections nothing enforced. Version 2's
 rule is that a feature is either verified end to end or it is deleted. A good
 deal of what follows is deletion.
 
+### Phase 2: see which context was used (feature/phase2-lineage)
+
+**Added**
+
+- Lineage log: every response that hands passage text to an AI client (or to
+  the terminal) is logged in four new tables in the knowledge base file:
+  when, which client and version (from the MCP request), which tool, the
+  query, and every passage ID with its document, position, date, status
+  (`sent`, `cut`, `omitted`, `derived` for graph entities, `withheld` for
+  phase 3) and a SHA-256 of the exact text sent. Entries are hash-chained;
+  the sent text is stored once per hash. A background writer with its own
+  connection does the writing, so no call waits for the log, and a failed
+  write never fails a call (it is counted in `lineage-lost.log`).
+- A stamp line first in every response that hands out passage text:
+  `[conduit handover h_… · N passages · cite a passage as [passage_id]]`.
+  Empty searches are logged and stamped `· 0 passages`. The MCP handshake now
+  sends server instructions asking the AI to cite `[passage_id]`.
+- `kb_sources_used` MCP tool: what Conduit handed to this client in this
+  connection, newest first, without repeating passage text.
+- `kb_check_answer` MCP tool and `conduit lineage check`: marks each sentence
+  of an answer quoted, facts match, facts differ, similar meaning or not
+  found, and checks every `[passage_id]` citation. No generative model.
+- `conduit lineage list | show | passage | check | session | verify | prune`.
+  `lineage session` reads a Claude Code session file and reports, per reply,
+  the handovers before it and an answer check.
+- Settings `lineage.enabled` (true), `lineage.keep_days` (90),
+  `lineage.keep_text_days` (30), `lineage.log_query` (true). Retention runs
+  when a Conduit program starts, at most once a day.
+- `conduit doctor` reports the lineage log: on or off, entries, chain intact,
+  and entries that could not be written.
+
+**Changed**
+
+- The MCP handshake reports the Conduit build version instead of a fixed
+  `1.0.0` (P2-B1).
+- `kag_query` with the graph on, and `conduit kb kag-query`, now go through
+  the handover pipeline, so graph answers are logged and stamped (P2-B2).
+  `kag-query --format json` gains `handover_id`.
+- `kb_get_document` prints one line naming its passages:
+  `Passages: N of M (first to last)` (P2-B4).
+- The `kb_context` prompt is logged as `prompt:kb_context` with the real
+  client, and returns every text block (P2-B5).
+- `conduit kb search`, `kb recall` and `kb passages` print the stamp first;
+  their `--json` output gains `handover_id`. CLI searches log their query and
+  are logged even when empty (P2-B10).
+- `conduit uninstall --keep-data` removes the lineage log (tables and
+  `lineage-lost.log`); indexed data stays.
+- Removing a source purges the sent text it handed out at once; its log rows
+  stay until they age out.
+
+**Fixed**
+
+- `kb_get_document` logged its last passage whole although the page showed
+  only part of it (P2-B6).
+- Passages left out by the size budget were kept as bare IDs (P2-B7).
+
 ### Phase 1: keep details and recall (feature/phase1-recall)
 
 **Added**

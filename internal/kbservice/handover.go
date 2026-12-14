@@ -23,6 +23,7 @@ package kbservice
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,9 @@ import (
 
 	"github.com/simpleflo/conduit/internal/kb"
 )
+
+// stampRe matches a stamp line exactly (see StampLine).
+var stampRe = regexp.MustCompile(`^\[conduit handover (h_[0-9A-HJKMNP-TV-Z]{16}) · (\d+) passages?(?: · cite a passage as \[passage_id\])?\]$`)
 
 // Budget defaults (design: "The size budget").
 const (
@@ -93,9 +97,31 @@ type Handover struct {
 	Query    string
 	MaxChars int
 
+	// Phase 2 (lineage). ID is set by Deliver when the handover log is on;
+	// it is what the stamp line names. Kind is query, read or audit. The
+	// caller fields are copied from the request context before the policy
+	// filter runs, so phase 3 rules can depend on the client.
+	ID            string
+	Kind          string
+	FrontEnd      string
+	ClientName    string
+	ClientVersion string
+	ConnectionID  string
+	// PolicyID names the rule set that ran (phase 3).
+	PolicyID string
+	// Withheld lists passages a policy blocked (phase 3 fills it).
+	Withheld []Passage
+	// Graph is a knowledge-graph answer handed over as one block (P2-B2).
+	Graph *GraphAnswer
+	// sentAt is when the response left the pipeline.
+	sentAt time.Time
+
 	Passages []Passage
 	// Omitted lists passage IDs dropped because the budget ran out.
 	Omitted []string
+	// OmittedPassages keeps the dropped passages whole, so the log can name
+	// their document, path and rank (P2-B7). Same order as Omitted.
+	OmittedPassages []Passage
 	// Next is set on a paged read with more to come.
 	Next *NextPage
 	// Notes are lines shown above the passages (degraded mode, etc.).
@@ -107,6 +133,21 @@ type Handover struct {
 
 	// Docs carries per-document headers for prompt-ready responses.
 	Docs []ContextDoc
+}
+
+// GraphAnswer is the text of a knowledge-graph answer and the entities it
+// was derived from. The whole text is one block; each entity is logged as an
+// item with status derived and its source document.
+type GraphAnswer struct {
+	Text  string
+	Items []GraphItem
+}
+
+// GraphItem is one entity behind a graph answer.
+type GraphItem struct {
+	Name       string
+	Type       string
+	DocumentID string
 }
 
 // ContextDoc is one document in a prompt-ready (kb_search_with_context)
@@ -193,10 +234,26 @@ func (s *Service) HandoverRuns() int64 { return s.handover.runs.Load() }
 
 // Deliver runs a response through the pipeline: policy filter, size budget,
 // log. Every response that carries passage text goes through here once.
+//
+// Phase 2: before the filter, the caller on ctx is copied into the handover.
+// After the budget, when a handover log is installed, the handover gets an ID
+// (the stamp line names it) and a snapshot goes to the log.
 func (s *Service) Deliver(ctx context.Context, h *Handover) (*Handover, error) {
 	s.handover.mu.RLock()
 	policy, log := s.handover.policy, s.handover.log
 	s.handover.mu.RUnlock()
+
+	c, ok := CallerFrom(ctx)
+	if !ok {
+		c = s.defaultCaller
+	}
+	h.FrontEnd, h.ClientName, h.ClientVersion, h.ConnectionID = c.FrontEnd, c.ClientName, c.ClientVersion, c.ConnectionID
+	if c.Tool != "" {
+		h.Tool = c.Tool
+	}
+	if h.Kind == "" {
+		h.Kind = KindQuery
+	}
 
 	if err := policy.Apply(ctx, h); err != nil {
 		return nil, fmt.Errorf("policy filter: %w", err)
@@ -205,7 +262,13 @@ func (s *Service) Deliver(ctx context.Context, h *Handover) (*Handover, error) {
 		applyBudget(h)
 	}
 	s.handover.runs.Add(1)
-	log.Record(ctx, h)
+	if _, off := log.(noLog); !off {
+		h.sentAt = s.now()
+		if h.ID == "" {
+			h.ID = handoverIDs.next(h.sentAt)
+		}
+		log.Record(ctx, h)
+	}
 	return h, nil
 }
 
@@ -254,6 +317,7 @@ func applyBudget(h *Handover) {
 			} else {
 				h.Omitted = append(h.Omitted, p.ID)
 			}
+			h.OmittedPassages = append(h.OmittedPassages, p)
 			continue
 		}
 		text, removed := cutAround(p.Text, h.Query, room)
@@ -424,6 +488,9 @@ func RenderHandoverBlocks(h *Handover) []string {
 		return nil
 	}
 	var blocks []string
+	if st := StampLine(h); st != "" {
+		blocks = append(blocks, st)
+	}
 	blocks = append(blocks, h.Notes...)
 	for _, p := range h.Passages {
 		blocks = append(blocks, RenderHit(p))
@@ -461,6 +528,10 @@ func RenderContext(h *Handover) string {
 		return ""
 	}
 	var sb strings.Builder
+	if st := StampLine(h); st != "" {
+		sb.WriteString(st)
+		sb.WriteString("\n\n")
+	}
 	for _, n := range h.Notes {
 		sb.WriteString(n)
 		sb.WriteString("\n\n")

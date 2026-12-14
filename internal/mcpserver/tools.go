@@ -19,6 +19,10 @@ const (
 	// Phase 1.
 	ToolRecall      = "kb_recall"
 	ToolGetPassages = "kb_get_passages"
+
+	// Phase 2.
+	ToolSourcesUsed = "kb_sources_used"
+	ToolCheckAnswer = "kb_check_answer"
 )
 
 // ToolNames lists every tool this server registers.
@@ -32,6 +36,8 @@ var ToolNames = []string{
 	ToolKAGQuery,
 	ToolRecall,
 	ToolGetPassages,
+	ToolSourcesUsed,
+	ToolCheckAnswer,
 }
 
 // ---------------------------------------------------------------------------
@@ -113,6 +119,20 @@ type getPassagesArgs struct {
 	Start      int    `json:"start"`
 	Count      int    `json:"count"`
 	MaxChars   int    `json:"max_chars"`
+}
+
+// sourcesUsedArgs are kb_sources_used's arguments (phase 2).
+type sourcesUsedArgs struct {
+	HandoverID     string `json:"handover_id"`
+	Last           int    `json:"last"`
+	IncludeOmitted bool   `json:"include_omitted"`
+	Page           string `json:"page"`
+}
+
+// checkAnswerArgs are kb_check_answer's arguments (phase 2).
+type checkAnswerArgs struct {
+	Answer     string `json:"answer"`
+	HandoverID string `json:"handover_id"`
 }
 
 // ---------------------------------------------------------------------------
@@ -310,4 +330,31 @@ func (s *Server) registerTools() {
 			"max_chars":   integer("Response budget in characters (default: 12000, max: 40000). Reading stops before it and says where to continue."),
 		}),
 	}, s.toolGetPassages)
+
+	// Phase 2. New tools; nothing above this line changed.
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name: ToolSourcesUsed,
+		Description: "List what Conduit handed to you in this session: every Conduit search or read you made, newest first, with the passage_id, title, path, position and date of each passage. " +
+			"Call it when the user asks what an answer was based on, or which files or chats you used. " +
+			"It does not repeat passage text. Questions you answered without calling Conduit do not appear; if you never called Conduit, it says so.",
+		InputSchema: object(map[string]*jsonschema.Schema{
+			"handover_id":     str("Only this handover: the h_... value from the first line of a Conduit response in this session."),
+			"last":            integer("Only the last N Conduit queries (default: all of them, 50 per page)."),
+			"include_omitted": boolean("Also list passages the size budget left out (default: false)."),
+			"page":            str("The next-page marker from the previous answer."),
+		}),
+	}, s.toolSourcesUsed)
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name: ToolCheckAnswer,
+		Description: "Check a draft answer against the passages Conduit handed you in this session, before you give it to the user. " +
+			"Each sentence gets a verdict: quoted, facts match, facts differ (close wording but a different number, date, path or name), similar meaning, or not found. " +
+			"Every [passage_id] citation in the answer is checked too: was it handed over, and does it support its sentence. " +
+			"Uses plain text matching and the local embedding model, never a generative model, so the same answer always gets the same result. " +
+			"A 'not found' sentence may still be true; it just did not come from Conduit.",
+		InputSchema: object(map[string]*jsonschema.Schema{
+			"answer":      str("The answer text to check, up to 20,000 characters. Keep its [passage_id] citations."),
+			"handover_id": str("Check only against this handover (default: every Conduit query in this session, newest 50)."),
+		}, "answer"),
+	}, s.toolCheckAnswer)
 }

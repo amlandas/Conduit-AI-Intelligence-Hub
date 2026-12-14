@@ -15,6 +15,7 @@ import (
 	"github.com/simpleflo/conduit/internal/config"
 	"github.com/simpleflo/conduit/internal/embed"
 	"github.com/simpleflo/conduit/internal/kb"
+	"github.com/simpleflo/conduit/internal/kbservice"
 	"github.com/simpleflo/conduit/internal/store"
 )
 
@@ -1132,13 +1133,13 @@ Examples:
 		RunE: func(cmd *cobra.Command, args []string) error {
 			query := args[0]
 
-			// Open database
-			dbPath := kbPath()
-			db, err := store.New(dbPath)
+			// Open the knowledge base through the library, so the answer is
+			// handed over through the pipeline and logged (P2-B2).
+			svc, err := openKB()
 			if err != nil {
 				return fmt.Errorf("open database: %w", err)
 			}
-			defer db.Close()
+			defer svc.Close()
 
 			ctx := cmd.Context()
 
@@ -1150,8 +1151,8 @@ Examples:
 				graphEnabled = cfg.KB.KAG.Enabled
 			}
 			kagCfg := kb.KAGSearcherConfig{
-				DB:         db.DB(),
-				GraphStore: kb.NewGraphStore(db.DB(), graphEnabled),
+				DB:         svc.DB(),
+				GraphStore: kb.NewGraphStore(svc.DB(), graphEnabled),
 			}
 
 			// Set up hybrid search if requested
@@ -1167,7 +1168,7 @@ Examples:
 				} else {
 					embeddingSvc := kb.NewProviderEmbedder(provider)
 					// Open the entity vector index in the knowledge base file
-					vectorIndex, err := kb.NewSQLiteVectorIndex(db.DB(), kb.VectorIndexConfig{
+					vectorIndex, err := kb.NewSQLiteVectorIndex(svc.DB(), kb.VectorIndexConfig{
 						Dimension: embeddingSvc.Dimension(),
 					})
 					if err != nil {
@@ -1192,44 +1193,62 @@ Examples:
 				return fmt.Errorf("search entities: %w", err)
 			}
 
+			// Render first, then hand the exact text over: what is logged is
+			// what is printed.
+			output := map[string]interface{}{
+				"query":    query,
+				"entities": result.Entities,
+			}
+			if len(result.Relations) > 0 {
+				output["relations"] = result.Relations
+			}
+			var sb strings.Builder
 			if format == "json" {
-				output := map[string]interface{}{
-					"query":    query,
-					"entities": result.Entities,
-				}
-				if len(result.Relations) > 0 {
-					output["relations"] = result.Relations
-				}
 				data, _ := json.MarshalIndent(output, "", "  ")
-				fmt.Println(string(data))
+				sb.Write(data)
 			} else {
-				fmt.Printf("Query: %s\n", query)
-				fmt.Println("═══════════════════════════════════════")
-				fmt.Println()
-
+				fmt.Fprintf(&sb, "Query: %s\n", query)
+				fmt.Fprintln(&sb, "═══════════════════════════════════════")
+				fmt.Fprintln(&sb)
 				if len(result.Entities) == 0 {
-					fmt.Println("No matching entities found.")
-					return nil
+					fmt.Fprintln(&sb, "No matching entities found.")
 				}
-
 				for _, e := range result.Entities {
-					fmt.Printf("• %s (%s)\n", e.Name, e.Type)
+					fmt.Fprintf(&sb, "• %s (%s)\n", e.Name, e.Type)
 					if e.Description != "" {
-						fmt.Printf("  %s\n", truncate(e.Description, 80))
+						fmt.Fprintf(&sb, "  %s\n", truncate(e.Description, 80))
 					}
-					fmt.Printf("  Confidence: %.0f%%\n", e.Confidence*100)
-					fmt.Println()
+					fmt.Fprintf(&sb, "  Confidence: %.0f%%\n", e.Confidence*100)
+					fmt.Fprintln(&sb)
 				}
-
-				// Show relations if any
 				if len(result.Relations) > 0 {
-					fmt.Println("Relationships:")
+					fmt.Fprintln(&sb, "Relationships:")
 					for _, r := range result.Relations {
-						fmt.Printf("  %s → %s → %s\n", r.SubjectName, r.Predicate, r.ObjectName)
+						fmt.Fprintf(&sb, "  %s → %s → %s\n", r.SubjectName, r.Predicate, r.ObjectName)
 					}
 				}
 			}
 
+			h, err := svc.DeliverGraph(ctx, "kag_query", query, result, sb.String())
+			if err != nil {
+				return err
+			}
+
+			if format == "json" {
+				// The JSON shape gains handover_id (phase 2); the rest is
+				// unchanged.
+				if h.ID != "" {
+					output["handover_id"] = h.ID
+				}
+				data, _ := json.MarshalIndent(output, "", "  ")
+				fmt.Println(string(data))
+				return nil
+			}
+			if st := kbservice.StampLine(h); st != "" {
+				fmt.Println(st)
+				fmt.Println()
+			}
+			fmt.Print(h.Graph.Text)
 			return nil
 		},
 	}

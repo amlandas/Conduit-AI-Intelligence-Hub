@@ -250,7 +250,7 @@ func (s *Service) Passages(ctx context.Context, req PassagesRequest) (*Handover,
 		}
 	}
 
-	h := &Handover{Tool: "kb_get_passages", MaxChars: clampMaxChars(req.MaxChars), NoBudget: true}
+	h := &Handover{Tool: "kb_get_passages", Kind: KindRead, MaxChars: clampMaxChars(req.MaxChars), NoBudget: true}
 	used := 0
 	for i, p := range candidates {
 		n := utf8.RuneCountInString(p.Text)
@@ -580,6 +580,28 @@ type DocumentPage struct {
 	TotalChars int
 	Truncated  bool
 	Notice     string
+
+	// Phase 2 (P2-B4): which passages the page shows, so an AI that reads a
+	// whole document can still cite one. The last may be only partly shown.
+	FirstPassageID string
+	LastPassageID  string
+	PassagesShown  int
+	PassagesTotal  int
+	// HandoverID names the logged handover ("" with lineage off).
+	HandoverID string
+	// Handover is the delivered handover (for the stamp line).
+	Handover *Handover
+}
+
+// PassageLine is the line kb_get_document prints under its header (P2-B4).
+func (p *DocumentPage) PassageLine() string {
+	if p.PassagesShown == 0 {
+		return "Passages: none"
+	}
+	if p.PassagesShown == 1 {
+		return fmt.Sprintf("Passages: 1 of %d (%s)", p.PassagesTotal, p.FirstPassageID)
+	}
+	return fmt.Sprintf("Passages: %d of %d (%s to %s)", p.PassagesShown, p.PassagesTotal, p.FirstPassageID, p.LastPassageID)
 }
 
 // DocumentText returns a document's text: whole up to 20,000 characters,
@@ -587,6 +609,11 @@ type DocumentPage struct {
 // notice with the total size and the kb_get_passages call that continues
 // (B8). Exactly one of documentID and path must be given. A path that is not
 // indexed returns kb.ErrDocumentNotFound.
+//
+// P2-B6: the passage the page ends inside is trimmed to what the page shows
+// BEFORE the handover is delivered, because the log records inside Deliver.
+// So the logged texts, joined, are exactly the body shown, and that last
+// passage is logged as cut.
 func (s *Service) DocumentText(ctx context.Context, documentID, path string) (*DocumentPage, error) {
 	var doc *kb.Document
 	var err error
@@ -602,21 +629,63 @@ func (s *Service) DocumentText(ctx context.Context, documentID, path string) (*D
 	if err != nil {
 		return nil, fmt.Errorf("get chunks: %w", err)
 	}
-
-	// Hand the passages over first, then build the body from what the
-	// pipeline returned, so a policy filter (phase 3) applies to this text
-	// like any other. Only the passages that can appear in the first page are
-	// handed over -- including the one the page ends inside -- so a lineage
-	// log (phase 2) records exactly what the client could see.
-	h := &Handover{Tool: "kb_get_document", NoBudget: true}
-	shown := 0
-	for _, c := range chunks {
-		h.Passages = append(h.Passages, Passage{ID: c.ChunkID, DocumentID: doc.DocumentID, Index: c.Index,
-			Kind: doc.Kind, StartChar: c.StartChar, EndChar: c.EndChar, Text: c.Content})
-		shown += utf8.RuneCountInString(c.Content)
-		if shown > DocumentPageChars+len(chunks)*2 {
-			break
+	conversation := doc.Kind == kb.DocumentKindConversation
+	join := func(cs []kb.Chunk) string {
+		if conversation {
+			return kb.JoinPassages(cs)
 		}
+		parts := make([]string, len(cs))
+		for i, c := range cs {
+			parts[i] = c.Content
+		}
+		return joinDocumentChunks(parts)
+	}
+
+	// Decide what the page shows: every passage when the whole document fits;
+	// otherwise the passages up to the one the 20,000th character falls in,
+	// with that one trimmed so the join is exactly the first 20,000 characters.
+	full := join(chunks)
+	total := utf8.RuneCountInString(full)
+	shown := chunks
+	cutChars := 0
+	if total > DocumentPageChars {
+		k := 0
+		for k < len(chunks) && utf8.RuneCountInString(join(chunks[:k+1])) < DocumentPageChars {
+			k++
+		}
+		if k >= len(chunks) {
+			k = len(chunks) - 1
+		}
+		shown = append([]kb.Chunk(nil), chunks[:k+1]...)
+		last := []rune(shown[k].Content)
+		lo, hi := 0, len(last)
+		for lo < hi { // smallest prefix whose join reaches the page size
+			mid := (lo + hi) / 2
+			shown[k].Content = string(last[:mid])
+			if utf8.RuneCountInString(join(shown)) >= DocumentPageChars {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		shown[k].Content = string(last[:lo])
+		cutChars = len(last) - lo
+		if lo == 0 {
+			shown = shown[:k]
+			cutChars = 0
+		}
+	}
+
+	h := &Handover{Tool: "kb_get_document", Kind: KindRead, NoBudget: true}
+	for i, c := range shown {
+		p := Passage{ID: c.ChunkID, DocumentID: doc.DocumentID, Title: doc.Title, Path: doc.Path, Index: c.Index,
+			EndIndex: c.Index, Total: len(chunks), Kind: doc.Kind, MimeType: doc.MimeType,
+			StartChar: c.StartChar, EndChar: c.EndChar, TurnStart: c.TurnStart, TurnEnd: c.TurnEnd, TurnPart: c.TurnPart,
+			TsStart: c.TsStart, TsEnd: c.TsEnd, Modified: doc.ModifiedAt, Text: c.Content}
+		if i == len(shown)-1 && cutChars > 0 {
+			p.CutChars = cutChars
+		}
+		h.Passages = append(h.Passages, p)
 	}
 	h, err = s.Deliver(ctx, h)
 	if err != nil {
@@ -627,46 +696,30 @@ func (s *Service) DocumentText(ctx context.Context, documentID, path string) (*D
 	for i, p := range h.Passages {
 		delivered[i] = kb.Chunk{Content: p.Text, StartChar: p.StartChar, EndChar: p.EndChar, Index: p.Index}
 	}
-	var body string
-	if doc.Kind == kb.DocumentKindConversation {
-		body = kb.JoinPassages(delivered)
-	} else {
-		parts := make([]string, len(delivered))
-		for i, c := range delivered {
-			parts[i] = c.Content
-		}
-		body = joinDocumentChunks(parts)
+	body := join(delivered)
+	page := &DocumentPage{Doc: doc, TotalChars: total, HandoverID: h.ID, Handover: h,
+		PassagesShown: len(h.Passages), PassagesTotal: len(chunks)}
+	if len(h.Passages) > 0 {
+		page.FirstPassageID = h.Passages[0].ID
+		page.LastPassageID = h.Passages[len(h.Passages)-1].ID
 	}
-
-	// The total is the whole document's size, not just the handed-over part.
-	total := utf8.RuneCountInString(body)
-	if len(h.Passages) < len(chunks) {
-		if doc.Kind == kb.DocumentKindConversation {
-			total = utf8.RuneCountInString(kb.JoinPassages(chunks))
-		} else {
-			parts := make([]string, len(chunks))
-			for i, c := range chunks {
-				parts[i] = c.Content
-			}
-			total = utf8.RuneCountInString(joinDocumentChunks(parts))
-		}
-	}
-	page := &DocumentPage{Doc: doc, TotalChars: total}
-	if utf8.RuneCountInString(body) <= DocumentPageChars && len(h.Passages) == len(chunks) {
+	if total <= DocumentPageChars {
 		page.Body = body
 		return page, nil
 	}
 	page.Truncated = true
-	page.Body = string([]rune(body)[:min(DocumentPageChars, utf8.RuneCountInString(body))])
+	// A policy filter (phase 3) may lengthen text; the page never grows past its size.
+	if utf8.RuneCountInString(body) > DocumentPageChars {
+		body = string([]rune(body)[:DocumentPageChars])
+	}
+	page.Body = body
 	// Continue at the first passage not wholly shown.
-	next := len(h.Passages)
-	acc := 0
-	for i, p := range h.Passages {
-		acc += utf8.RuneCountInString(p.Text) + 2
-		if acc > DocumentPageChars {
-			next = p.Index
-			_ = i
-			break
+	next := len(chunks)
+	if n := len(h.Passages); n > 0 {
+		last := h.Passages[n-1]
+		next = last.Index + 1
+		if last.CutChars > 0 {
+			next = last.Index
 		}
 	}
 	page.Notice = fmt.Sprintf("[This document is %d characters long; this is the first %d. "+

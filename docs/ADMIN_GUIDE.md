@@ -43,6 +43,11 @@ Everything lives under the data directory, `~/.conduit` by default:
 | `~/.conduit/query-shape.jsonl` | Local query-shape log (see below). |
 | `~/.conduit/backups/` | Default destination for `conduit backup`. |
 | `~/.conduit/sync-on-use.lock`, `sync-on-use.json` | Sync-on-use lock and last-check stamp (phase 1). |
+| `~/.conduit/lineage-lost.log` | Lineage entries that could not be written (time, count, reason; never query text). Absent when nothing was lost. |
+
+The lineage log itself (phase 2) is four tables inside `conduit.db`:
+`kb_handovers`, `kb_handover_items`, `kb_handover_text` and `kb_lineage_head`.
+`conduit uninstall` removes them even with `--keep-data`.
 
 The binary is installed to `~/.local/bin/conduit` by default.
 
@@ -318,6 +323,38 @@ policy:
 telemetry:
   local_query_log: true       # local-only query-shape log; never uploaded
 ```
+
+### Lineage
+
+```yaml
+lineage:
+  enabled: true               # log every handover of passage text
+  keep_days: 90               # keep log entries this long
+  keep_text_days: 30          # keep the exact sent text this long
+  log_query: true             # store the query text with each entry
+```
+
+The log is local: it is part of `conduit.db`. With `enabled: false`, nothing
+is logged and no stamp line is printed. The `kb_sources_used` and
+`kb_check_answer` tools, and `conduit lineage check` and `session`, answer
+"Lineage is turned off on this Conduit install." A log written before lineage
+was turned off can still be read with `lineage list`, `show`, `passage` and
+`verify`, and it still ages out. Retention runs when any Conduit program
+starts, at most once a day, with lineage on or off; `conduit lineage prune`
+runs it now, and `--before DATE` also removes everything older than that date
+(a future date is refused). Viewing sent text with `lineage show --text`,
+`check` or `session` does not restart its retention clock.
+
+Each entry is hash-chained to the one before it. `conduit lineage verify`
+recomputes the chain and exits 1 if an entry was edited or removed. The chain
+detects accidental or partial edits; it does not stop someone with full access
+to the machine from rewriting the whole log. The sent text is outside the
+chain (only its hash is in it), so purging text keeps the chain valid.
+
+Writes go through a small in-process queue on their own database connection,
+so a tool call never waits for the log. If the queue is full or a write fails,
+the call still succeeds; the loss is appended to `lineage-lost.log`, the next
+entry records the gap, and `conduit doctor` reports the count.
 
 ---
 
@@ -635,6 +672,8 @@ The main tool. Checks, in order:
 - the vector index exists, and whether it is populated
 - **the embedding model stamp**: which model built the stored vectors, and
   whether it agrees with the one configured now
+- the lineage log: on or off, how many entries, whether the hash chain is
+  intact, and how many entries could not be written
 - at least one AI client has the MCP server configured
 
 The stamp line reports one of:
