@@ -371,3 +371,32 @@ The CLI's `kb search` prints through its v2-compatible response shape (the
 whole passages since phase 1. `kb recall` and `kb passages` use the shared
 renderer that the MCP tools use.
 
+### Phase 2: the answer check is lexical, so it has blind spots
+
+`kb_check_answer` and `conduit lineage check` match words and facts, plus the
+local embedding model when one is configured. They do not understand
+negation ("does not listen on port 7443" matches "listens on port 7443"), and
+a version or number attached to the wrong name in the answer can still match.
+"Facts differ" needs close wording; a reworded wrong fact usually shows as
+"not found". "Not found" means the sentence did not come from Conduit, not
+that it is false. The similar-meaning threshold (0.80) is a first estimate.
+
+### Phase 2: the Claude Code session report has not been checked against a real session file
+
+`conduit lineage session` reads stamps from tool results in a Claude Code
+`.jsonl` file, as the phase 1 reader does: from the documented format and
+test files built from it. Whether every Claude Code version keeps the stamp
+line intact in the session file is still to be confirmed on a recorded
+session.
+
+### Phase 2: the stamp counts graph entities as passages
+
+With the knowledge graph on, a `kag_query` answer is stamped
+`· N passages`, where N is the number of entities behind it. Graph answers
+have no passage IDs, so their stamp does not ask the AI to cite one.
+
+### Phase 2: uninstall while an MCP server runs
+
+`conduit uninstall --keep-data` drops the lineage tables. An MCP server
+still running at that moment cannot write its entries until it restarts;
+they are counted in `lineage-lost.log`.

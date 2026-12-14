@@ -502,7 +502,7 @@ Examples:
 			}
 			defer svc.Close()
 
-			result, err := svc.Search(cmd.Context(), searchReq)
+			result, stamp, err := svc.SearchWithStamp(cmd.Context(), searchReq)
 			if err != nil {
 				if jsonOutput {
 					fmt.Printf(`{"success":false,"error":"search failed: %s"}`, err.Error())
@@ -531,6 +531,13 @@ Examples:
 			// arrive as float64 and structs as maps, which is what it expects.
 			var resp map[string]interface{}
 			json.Unmarshal(data, &resp)
+
+			// Phase 2: the stamp line comes first, before any note, as in
+			// every MCP answer.
+			if stamp != "" {
+				fmt.Println(stamp)
+				fmt.Println()
+			}
 
 			results, _ := resp["results"].([]interface{})
 			searchMode, _ := resp["search_mode"].(string)

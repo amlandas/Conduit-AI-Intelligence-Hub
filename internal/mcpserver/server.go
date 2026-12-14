@@ -36,9 +36,21 @@ const (
 	// client-side configuration and prompt tuning carry over unchanged.
 	ServerName = "conduit-kb"
 
-	// ServerVersion is the MCP server implementation version.
+	// ServerVersion is the version advertised when no build version is known.
+	// Phase 2 (P2-B1): the server advertises the Conduit build version
+	// (kbservice.BuildVersion) instead, so the lineage log and the handshake
+	// agree. This constant remains for callers that referenced it.
 	ServerVersion = "1.0.0"
 )
+
+// Instructions is the block the server sends in the MCP handshake (phase 2).
+// Whether a client shows it to its model is client behaviour.
+const Instructions = "Conduit hands you passages from the user's own files and chats. " +
+	"Every Conduit response starts with a line like [conduit handover h_... · N passages]. " +
+	"When you use a passage in an answer, cite it as [passage_id], using the 'passage_id:' value printed with it. " +
+	"Do not cite a passage you did not receive. " +
+	"When the user asks what an answer is based on, call kb_sources_used. " +
+	"To check a draft answer against what Conduit handed over, call kb_check_answer."
 
 // Server is the Conduit Knowledge Base MCP server.
 //
@@ -67,6 +79,12 @@ type Server struct {
 
 	// autoSync refreshes auto sources on use; nil when sync on use is off.
 	autoSync *kbservice.AutoSyncer
+
+	// connID identifies this server's connection in the lineage log. Over
+	// stdio a server process serves exactly one client, so one ID per server
+	// is one ID per connection. The SDK's session ID is empty over stdio, so
+	// Conduit makes its own (phase 2).
+	connID string
 }
 
 // Options configures optional server behavior.
@@ -100,6 +118,10 @@ type Options struct {
 
 	// NoStartupSync skips the check at start (tests that count syncs).
 	NoStartupSync bool
+
+	// Version is advertised in the handshake. Empty means
+	// kbservice.BuildVersion() (P2-B1).
+	Version string
 }
 
 // New creates a KB MCP server with default options.
@@ -139,6 +161,7 @@ func NewWithOptions(db *sql.DB, hybrid *kb.HybridSearcher, opts Options) *Server
 		indexer:  kb.NewIndexer(db),
 		queryLog: querylog.New(opts.QueryLogDir, opts.QueryLogEnabled),
 		logger:   observability.Logger("kb.mcp"),
+		connID:   kbservice.NewConnectionID(),
 	}
 
 	s.svc = opts.Service
@@ -165,9 +188,14 @@ func NewWithOptions(db *sql.DB, hybrid *kb.HybridSearcher, opts Options) *Server
 		}
 	}
 
+	version := opts.Version
+	if version == "" {
+		version = kbservice.BuildVersion()
+	}
 	s.mcp = mcp.NewServer(
-		&mcp.Implementation{Name: ServerName, Version: ServerVersion},
+		&mcp.Implementation{Name: ServerName, Version: version},
 		&mcp.ServerOptions{
+			Instructions: Instructions,
 			// Start from empty capabilities so the SDK's historical default of
 			// advertising "logging" is not inherited: the previous server never
 			// advertised or implemented logging, and the logging feature is
@@ -210,6 +238,33 @@ func (s *Server) SyncRuns() int {
 		return 0
 	}
 	return s.autoSync.Runs()
+}
+
+// ConnectionID is this server's connection ID in the lineage log.
+func (s *Server) ConnectionID() string { return s.connID }
+
+// caller puts the calling client on ctx, so the handover pipeline logs who
+// received the text (P2-B3). A context the prompt handler already marked keeps
+// its caller: the prompt runs the kb_search_with_context handler and must be
+// logged as prompt:kb_context (P2-B5).
+func (s *Server) caller(ctx context.Context, info *mcp.Implementation, tool string) context.Context {
+	if prev, ok := kbservice.CallerFrom(ctx); ok && prev.FrontEnd == kbservice.FrontEndMCP {
+		return ctx
+	}
+	c := kbservice.Caller{FrontEnd: kbservice.FrontEndMCP, ConnectionID: s.connID, Tool: tool}
+	if info != nil {
+		c.ClientName, c.ClientVersion = info.Name, info.Version
+	}
+	return kbservice.WithCaller(ctx, c)
+}
+
+// toolClient reads the client from a tool call. req is nil when a handler is
+// called directly (the prompt handler before phase 2, tests).
+func toolClient(req *mcp.CallToolRequest) *mcp.Implementation {
+	if req == nil {
+		return nil
+	}
+	return req.ClientInfo()
 }
 
 // MCPServer exposes the underlying SDK server. It is primarily useful for

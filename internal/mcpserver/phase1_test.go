@@ -102,8 +102,9 @@ func TestP1_ToolListHasRecallAndPassages(t *testing.T) {
 			t.Errorf("tool %s not registered", name)
 		}
 	}
-	if len(res.Tools) != 9 {
-		t.Errorf("%d tools, want 9", len(res.Tools))
+	// Phase 2 added kb_sources_used and kb_check_answer (design, tools table).
+	if len(res.Tools) != 11 {
+		t.Errorf("%d tools, want 11", len(res.Tools))
 	}
 }
 
@@ -114,6 +115,8 @@ func TestP1_RecallThroughMCP(t *testing.T) {
 	if isErr {
 		t.Fatalf("error: %s", out)
 	}
+	// Phase 2: the response starts with the stamp line; the first hit follows.
+	out = stripStamp(t, out)
 	blocks := strings.Split(out, "\n**")
 	first := blocks[0]
 	if !strings.Contains(first, "reconcile_ledger_v3.py") {

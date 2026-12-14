@@ -1279,3 +1279,7 @@ func sortDescByScore[T any](items []T, score func(T) float32) {
 		}
 	}
 }
+
+// DecodeVector decodes a stored kb_vectors.embedding blob. Phase 2's answer
+// check reuses a passage's stored vector instead of embedding it again.
+func DecodeVector(b []byte) []float32 { return decodeVector(b) }

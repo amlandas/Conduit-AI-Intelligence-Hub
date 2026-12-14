@@ -24,6 +24,8 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -63,6 +65,17 @@ type Service struct {
 	// syncDir holds the sync-on-use lock and stamp files.
 	syncDir string
 
+	// lin is the handover log (phase 2); nil when lineage is off.
+	lin *lineage
+	// clock is a test seam for retention; nil means time.Now.
+	clock func() time.Time
+	// defaultCaller is used when a request context names no caller.
+	defaultCaller Caller
+
+	// vecCache holds sentence vectors for the answer check.
+	vecMu    sync.Mutex
+	vecCache map[string][]float32
+
 	logger zerolog.Logger
 }
 
@@ -71,6 +84,12 @@ type OpenOptions struct {
 	// Embedder replaces the configured embedding provider. Tests use it to
 	// run the semantic path with no model and no network.
 	Embedder kb.Embedder
+
+	// Clock replaces time.Now for the handover log (retention tests).
+	Clock func() time.Time
+
+	// lineageQueue sizes the log writer's queue (tests force it full).
+	lineageQueue int
 }
 
 // Open opens the knowledge base described by cfg.
@@ -106,6 +125,7 @@ func OpenWith(cfg *config.Config, oo OpenOptions) (*Service, error) {
 		logger:   logger,
 		handover: newPipeline(),
 		syncDir:  cfg.DataDir,
+		clock:    oo.Clock,
 	}
 
 	s.source = kb.NewSourceManager(s.db)
@@ -177,6 +197,22 @@ func OpenWith(cfg *config.Config, oo OpenOptions) (*Service, error) {
 		}
 	}
 
+	// Lineage (phase 2). A log that cannot open never stops the command:
+	// lineage is then off for this program, and doctor says why.
+	if cfg.Lineage.Enabled {
+		lin, lerr := openLineage(cfg, s.now, oo.lineageQueue)
+		if lerr != nil {
+			logger.Warn().Err(lerr).Msg("handover log unavailable; lineage is off for this run")
+		} else {
+			s.lin = lin
+			s.handover.log = lin
+			lin.pruneAtStart(s.now())
+		}
+	} else if lineageTablesExist(context.Background(), s.db) {
+		// Lineage is off but an old log exists: keep ageing it out.
+		pruneAtStartOn(s.db, cfg.Lineage, s.now())
+	}
+
 	return s, nil
 }
 
@@ -212,6 +248,11 @@ func Attach(db *sql.DB, hybrid *kb.HybridSearcher) *Service {
 func (s *Service) Close() error {
 	if s == nil {
 		return nil
+	}
+	// Flush the handover log first: a CLI command's entry must be in the log
+	// when the command returns.
+	if s.lin != nil {
+		s.lin.close()
 	}
 	if c, ok := s.embedder.(interface{ Close() error }); ok && s.embedder != nil {
 		_ = c.Close()
@@ -337,10 +378,24 @@ type RemoveResult struct {
 
 // RemoveSource deletes a source and everything indexed from it.
 func (s *Service) RemoveSource(ctx context.Context, sourceID string) (*RemoveResult, error) {
+	// Phase 2: note the source's documents first; once they are deleted,
+	// nothing links logged text back to them.
+	var docIDs []string
+	if rows, qerr := s.db.QueryContext(ctx, `SELECT document_id FROM kb_documents WHERE source_id = ?`, sourceID); qerr == nil {
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				docIDs = append(docIDs, id)
+			}
+		}
+		rows.Close()
+	}
 	res, err := s.source.Remove(ctx, sourceID)
 	if err != nil {
 		return nil, err
 	}
+	// The text this source handed out goes with it, at once.
+	s.purgeSourceText(ctx, sourceID, docIDs)
 	return &RemoveResult{
 		DocumentsDeleted: res.DocumentsDeleted,
 		VectorsDeleted:   res.VectorsDeleted,

@@ -155,6 +155,8 @@ func TestIssue97_ToolSchemasUnchanged(t *testing.T) {
 		ToolKAGQuery: true,
 		// Phase 1 added these two deliberately (design, AC-37).
 		ToolRecall: true, ToolGetPassages: true,
+		// Phase 2 added these two deliberately (design, tools table).
+		ToolSourcesUsed: true, ToolCheckAnswer: true,
 	}
 	for _, tool := range tools.Tools {
 		if !want[tool.Name] {

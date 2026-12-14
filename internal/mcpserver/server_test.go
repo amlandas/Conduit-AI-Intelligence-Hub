@@ -15,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/simpleflo/conduit/internal/kb"
+	"github.com/simpleflo/conduit/internal/kbservice"
 	"github.com/simpleflo/conduit/internal/store"
 )
 
@@ -248,8 +249,10 @@ func TestHandshakeNegotiatesCurrentSpec(t *testing.T) {
 	if init.ServerInfo.Name != ServerName {
 		t.Errorf("server name = %q, want %q", init.ServerInfo.Name, ServerName)
 	}
-	if init.ServerInfo.Version != ServerVersion {
-		t.Errorf("server version = %q, want %q", init.ServerInfo.Version, ServerVersion)
+	// P2-B1: the handshake carries the Conduit build version, not a fixed
+	// "1.0.0" that never changed with releases.
+	if init.ServerInfo.Version != kbservice.BuildVersion() {
+		t.Errorf("server version = %q, want %q", init.ServerInfo.Version, kbservice.BuildVersion())
 	}
 	if init.Capabilities == nil || init.Capabilities.Tools == nil {
 		t.Error("server did not advertise the tools capability")
@@ -695,6 +698,9 @@ func TestToolSchemasAreFrozen(t *testing.T) {
 		// Phase 1: two new tools, frozen from their first release.
 		ToolRecall:      {"query", "limit", "document_id", "since", "until", "context", "max_chars"},
 		ToolGetPassages: {"passage_id", "before", "after", "document_id", "from_turn", "to_turn", "start", "count", "max_chars"},
+		// Phase 2: two new tools, frozen from their first release.
+		ToolSourcesUsed: {"handover_id", "last", "include_omitted", "page"},
+		ToolCheckAnswer: {"answer", "handover_id"},
 	}
 
 	for _, tool := range res.Tools {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"github.com/simpleflo/conduit/internal/kbservice"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,7 +41,9 @@ func uninstallCmd() *cobra.Command {
 optionally its data.
 
 UNINSTALL OPTIONS:
-  --keep-data    Remove the binary and PATH entries, keep indexed data
+  --keep-data    Remove the binary and PATH entries, keep indexed data.
+                 The lineage log (what was handed to AI clients) is
+                 removed even with --keep-data: it is history, not data.
   --all          Remove everything including the data directory
 
 SAFETY FLAGS:
@@ -137,6 +140,7 @@ Examples:
 				fmt.Println("Choose uninstall option:")
 				fmt.Println()
 				fmt.Println("  [1] Keep Data - Remove the binary and PATH entries, keep indexed data")
+				fmt.Println("                  (the lineage log of what AI clients were sent is removed)")
 				fmt.Println("  [2] Remove All - Remove the binary, PATH entries and all data")
 				fmt.Println("  [q] Cancel")
 				fmt.Println()
@@ -218,6 +222,22 @@ Examples:
 			result, err := setuppkg.Uninstall(ctx, dataDir, opts)
 			if err != nil {
 				return fmt.Errorf("uninstall failed: %w", err)
+			}
+
+			// Phase 2: the lineage log is history, not knowledge base data,
+			// so it goes even with --keep-data (design, open question 6).
+			// With the data directory removed it goes with it. --prefix
+			// removes one install and leaves the shared data alone.
+			if !opts.RemoveDataDir && prefix == "" {
+				if dryRun {
+					result.ItemsRemoved = append(result.ItemsRemoved,
+						"[DRY RUN] Would remove the lineage log (handover tables and "+kbservice.LineageLostFile+")")
+				} else if lerr := kbservice.RemoveLineage(cfg); lerr != nil {
+					result.ItemsFailed = append(result.ItemsFailed, "lineage log")
+					result.Errors = append(result.Errors, fmt.Sprintf("Failed to remove the lineage log: %v", lerr))
+				} else {
+					result.ItemsRemoved = append(result.ItemsRemoved, "Lineage log (handover tables, "+kbservice.LineageLostFile+")")
+				}
 			}
 
 			// Strip the MCP entries. A client left pointing at a binary that no

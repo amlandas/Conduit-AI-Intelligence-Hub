@@ -71,8 +71,9 @@ func degradedBanner(res *kb.HybridSearchResult) string {
 // Phase 1: the handler no longer formats passage text. The library runs the
 // search, the handover pipeline applies the size budget, and RenderHandover
 // prints each hit in the phase 1 format (B3: whole passages, B13: dates).
-func (s *Server) toolSearch(ctx context.Context, _ *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) toolSearch(ctx context.Context, req *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, any, error) {
 	s.touch()
+	ctx = s.caller(ctx, toolClient(req), "")
 
 	// Query-shape instrumentation: features only, never the query text.
 	// kb_search has no hop argument, so hop depth is recorded as 0 -- which is
@@ -130,8 +131,9 @@ func (s *Server) indexGuidance(ctx context.Context) string {
 // order (most negative score first) with the same citation fields kb_search
 // emits, so an agent can iterate on keywords without the ranking shifting
 // underneath it.
-func (s *Server) toolLexicalSearch(ctx context.Context, _ *mcp.CallToolRequest, args lexicalSearchArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) toolLexicalSearch(ctx context.Context, req *mcp.CallToolRequest, args lexicalSearchArgs) (*mcp.CallToolResult, any, error) {
 	s.touch()
+	ctx = s.caller(ctx, toolClient(req), "")
 	h, _, err := s.svc.SearchHits(ctx, kbservice.SearchHitsRequest{
 		Tool:     ToolLexicalSearch,
 		Query:    args.Query,
@@ -152,8 +154,9 @@ func (s *Server) toolLexicalSearch(ctx context.Context, _ *mcp.CallToolRequest, 
 // toolSearchWithContext performs a search and returns processed, prompt-ready
 // results: best documents first (B1, B2), each excerpt whole and with its own
 // position (B3, B6), chat text never filtered (B5).
-func (s *Server) toolSearchWithContext(ctx context.Context, _ *mcp.CallToolRequest, args searchWithContextArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) toolSearchWithContext(ctx context.Context, req *mcp.CallToolRequest, args searchWithContextArgs) (*mcp.CallToolResult, any, error) {
 	s.touch()
+	ctx = s.caller(ctx, toolClient(req), "")
 	h, err := s.svc.ContextSearch(ctx, kbservice.ContextSearchRequest{
 		Query:      args.Query,
 		SourceID:   args.SourceID,
@@ -170,14 +173,15 @@ func (s *Server) toolSearchWithContext(ctx context.Context, _ *mcp.CallToolReque
 			text = strings.Join(h.Notes, "\n\n") + "\n\n" + text
 		}
 		text += s.indexGuidance(ctx)
-		return textResult(text), nil, nil
+		return textResult(withStamp(h, text)), nil, nil
 	}
 	return textResult(kbservice.RenderContext(h)), nil, nil
 }
 
 // toolRecall searches past conversations (phase 1).
-func (s *Server) toolRecall(ctx context.Context, _ *mcp.CallToolRequest, args recallArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) toolRecall(ctx context.Context, req *mcp.CallToolRequest, args recallArgs) (*mcp.CallToolResult, any, error) {
 	s.touch()
+	ctx = s.caller(ctx, toolClient(req), "")
 	s.queryLog.Log(querylog.Shape(ToolRecall, args.Query, 0, s.graph.Enabled()))
 	h, err := s.svc.Recall(ctx, kbservice.RecallRequest{
 		Query:      args.Query,
@@ -201,8 +205,9 @@ func (s *Server) toolRecall(ctx context.Context, _ *mcp.CallToolRequest, args re
 }
 
 // toolGetPassages reads passages around a hit, by turns, or by position.
-func (s *Server) toolGetPassages(ctx context.Context, _ *mcp.CallToolRequest, args getPassagesArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) toolGetPassages(ctx context.Context, req *mcp.CallToolRequest, args getPassagesArgs) (*mcp.CallToolResult, any, error) {
 	s.touch()
+	ctx = s.caller(ctx, toolClient(req), "")
 	h, err := s.svc.Passages(ctx, kbservice.PassagesRequest{
 		PassageID:  args.PassageID,
 		Before:     args.Before,
@@ -272,8 +277,9 @@ const getDocumentPathMiss = "No indexed document has that path. " +
 // Two keys, exactly one of them: document_id is the primary key search results
 // now carry, and path is the alternative for a caller holding only the location
 // (kb_documents.path is UNIQUE, so it identifies a document just as precisely).
-func (s *Server) toolGetDocument(ctx context.Context, _ *mcp.CallToolRequest, args getDocumentArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) toolGetDocument(ctx context.Context, req *mcp.CallToolRequest, args getDocumentArgs) (*mcp.CallToolResult, any, error) {
 	s.touch()
+	ctx = s.caller(ctx, toolClient(req), "")
 	documentID := strings.TrimSpace(args.DocumentID)
 	path := strings.TrimSpace(args.Path)
 
@@ -291,12 +297,18 @@ func (s *Server) toolGetDocument(ctx context.Context, _ *mcp.CallToolRequest, ar
 		return nil, nil, fmt.Errorf("get document: %w", err)
 	}
 
-	text := fmt.Sprintf("# %s\n\nPath: %s\nType: %s\nSize: %d bytes\n\n---\n\n%s",
-		page.Doc.Title, page.Doc.Path, page.Doc.MimeType, page.Doc.Size, page.Body)
+	// Phase 2: the stamp line first, and one line naming the passages the
+	// page holds, so an AI that read a whole document can cite one (P2-B4).
+	text := fmt.Sprintf("# %s\n\nPath: %s\nType: %s\nSize: %d bytes\n",
+		page.Doc.Title, page.Doc.Path, page.Doc.MimeType, page.Doc.Size)
+	if line := page.PassageLine(); line != "" {
+		text += line + "\n"
+	}
+	text += "\n---\n\n" + page.Body
 	if page.Notice != "" {
 		text += "\n\n" + page.Notice
 	}
-	return textResult(text), nil, nil
+	return textResult(withStamp(page.Handover, text)), nil, nil
 }
 
 // toolStats returns KB statistics.
@@ -381,8 +393,9 @@ const graphEmptyNote = "graph: enabled, empty\n\n" +
 //     citable content instead of an error it has to recover from.
 //   - Graph enabled: search entities and traverse the SQLite edge tables, in
 //     the same response shape as before.
-func (s *Server) toolKagQuery(ctx context.Context, _ *mcp.CallToolRequest, args kagQueryArgs) (*mcp.CallToolResult, any, error) {
+func (s *Server) toolKagQuery(ctx context.Context, req *mcp.CallToolRequest, args kagQueryArgs) (*mcp.CallToolResult, any, error) {
 	s.touch()
+	ctx = s.caller(ctx, toolClient(req), "")
 	graphEnabled := s.graph.Enabled()
 
 	// Query-shape instrumentation. Records features of the query, never the
@@ -405,7 +418,7 @@ func (s *Server) toolKagQuery(ctx context.Context, _ *mcp.CallToolRequest, args 
 	}
 
 	// Build search request
-	req := &kb.KAGSearchRequest{
+	kreq := &kb.KAGSearchRequest{
 		Query:            args.Query,
 		EntityHints:      args.Entities,
 		MaxHops:          maxHops,
@@ -415,7 +428,7 @@ func (s *Server) toolKagQuery(ctx context.Context, _ *mcp.CallToolRequest, args 
 	}
 
 	// Perform search
-	result, err := s.kagSearcher.Search(ctx, req)
+	result, err := s.kagSearcher.Search(ctx, kreq)
 	if err != nil {
 		return nil, nil, fmt.Errorf("kag search: %w", err)
 	}
@@ -426,8 +439,18 @@ func (s *Server) toolKagQuery(ctx context.Context, _ *mcp.CallToolRequest, args 
 		return s.kagFallback(ctx, args, graphEmptyNote)
 	}
 
-	// Add formatted context as main content
-	texts := []string{result.Context}
+	// P2-B2: the graph answer goes through the pipeline, so it is logged with
+	// a stamp and phase 3's filter sees it. The formatted context is the one
+	// block of handed-over text; the entity count line is not content.
+	h, err := s.svc.DeliverGraph(ctx, ToolKAGQuery, args.Query, result, result.Context)
+	if err != nil {
+		return nil, nil, err
+	}
+	var texts []string
+	if st := kbservice.StampLine(h); st != "" {
+		texts = append(texts, st)
+	}
+	texts = append(texts, h.Graph.Text)
 
 	// Add entity details if present
 	entityDetails := fmt.Sprintf("\n---\nFound %d entities", len(result.Entities))
@@ -488,7 +511,14 @@ func (s *Server) kagFallback(ctx context.Context, args kagQueryArgs, note string
 		texts = append(texts, "Retrieval fallback also failed: "+err.Error())
 		return textResult(texts...), nil, nil
 	}
-	texts = append(texts, kbservice.RenderHandoverBlocks(h)...)
+	// The stamp stays the first line of the response; the "graph: ..." note
+	// follows it (AC-42).
+	blocks := kbservice.RenderHandoverBlocks(h)
+	if st := kbservice.StampLine(h); st != "" && len(blocks) > 0 && blocks[0] == st {
+		texts = append([]string{st}, texts...)
+		blocks = blocks[1:]
+	}
+	texts = append(texts, blocks...)
 
 	if len(h.Passages) == 0 {
 		noteText := "No results found for: " + query
@@ -500,6 +530,65 @@ func (s *Server) kagFallback(ctx context.Context, args kagQueryArgs, note string
 	}
 
 	return textResult(texts...), nil, nil
+}
+
+// lineageAnswer turns the read side's fixed refusals into plain text answers:
+// an AI asking about another connection's handover, or about a Conduit with
+// lineage off, gets a sentence, not a protocol error.
+func lineageAnswer(err error) (*mcp.CallToolResult, bool) {
+	switch {
+	case errors.Is(err, kbservice.ErrNotInSession), errors.Is(err, kbservice.ErrLineageOff):
+		return textResult(err.Error()), true
+	}
+	return nil, false
+}
+
+// toolSourcesUsed lists this connection's handovers (phase 2). It hands out
+// no passage text, so it is not itself logged.
+func (s *Server) toolSourcesUsed(ctx context.Context, _ *mcp.CallToolRequest, args sourcesUsedArgs) (*mcp.CallToolResult, any, error) {
+	s.touch()
+	res, err := s.svc.SourcesUsed(ctx, kbservice.SourcesUsedRequest{
+		ConnectionID:   s.connID,
+		HandoverID:     args.HandoverID,
+		Last:           args.Last,
+		IncludeOmitted: args.IncludeOmitted,
+		Page:           args.Page,
+	})
+	if err != nil {
+		if r, ok := lineageAnswer(err); ok {
+			return r, nil, nil
+		}
+		return nil, nil, err
+	}
+	return textResult(kbservice.RenderSourcesUsed(res)), nil, nil
+}
+
+// toolCheckAnswer checks an answer against this connection's handovers
+// (phase 2). Its quotes go through the pipeline as an audit read.
+func (s *Server) toolCheckAnswer(ctx context.Context, req *mcp.CallToolRequest, args checkAnswerArgs) (*mcp.CallToolResult, any, error) {
+	s.touch()
+	ctx = s.caller(ctx, toolClient(req), "")
+	rep, err := s.svc.CheckAnswer(ctx, kbservice.CheckRequest{
+		Answer:       args.Answer,
+		ConnectionID: s.connID,
+		HandoverID:   args.HandoverID,
+	})
+	if err != nil {
+		if r, ok := lineageAnswer(err); ok {
+			return r, nil, nil
+		}
+		return nil, nil, err
+	}
+	return textResult(kbservice.RenderCheckReport(rep)), nil, nil
+}
+
+// withStamp puts the stamp line first in a one-text response. It returns text
+// unchanged when lineage is off (no stamp).
+func withStamp(h *kbservice.Handover, text string) string {
+	if st := kbservice.StampLine(h); st != "" {
+		return st + "\n\n" + text
+	}
+	return text
 }
 
 // removeOverlaps removes overlapping content from chunks.

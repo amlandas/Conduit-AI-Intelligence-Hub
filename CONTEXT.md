@@ -100,6 +100,21 @@ layer, no socket, no daemon.
   format passage text themselves. `recall.go` holds kb_recall, passage reads,
   and kb_get_document paging; `autosync.go` is sync on use (lock file plus
   stamp in the data directory, no background process).
+- **Phase 2:** `lineage.go` fills the handover-log hook. `Deliver` assigns a
+  handover ID (`h_` + 16 Crockford base32, monotonic per process), copies the
+  caller from the context (`WithCaller`: front end, client name and version,
+  connection ID; the MCP server reads the client from each request), and
+  queues a snapshot. A writer goroutine with its OWN SQLite connection appends
+  each entry in one immediate transaction (hash chain over `prev_hash` and the
+  row plus item rows; `seq` from `kb_lineage_head.last_seq`). Recording never
+  blocks and never fails a call: overflow and write errors go to
+  `lineage-lost.log` and the next entry's `gap_before`. Renderers put
+  `StampLine` first. `lineage_read.go` is the read side (list, show, passage,
+  sources used); `answercheck.go` the deterministic answer check;
+  `session.go` the Claude Code session report; `graph.go` puts graph answers
+  on the pipeline. Anything that prints sent text again (show --text, checks,
+  session) goes back through `Deliver` as kind `audit`, so phase 3's filter
+  sees it. Audit entries are never in scope for sources-used or checks.
 
 ### `internal/kb`
 

@@ -231,6 +231,65 @@ conduit kb passages --doc doc_1a2b3c4d5e6f7a8b --start 40 --count 10
 Chat sources are opt-in, and their text is never sent to the knowledge graph
 or to any cloud provider.
 
+### Seeing which context an answer used
+
+Every time Conduit hands passage text to an AI client, it writes one entry to
+a local log, the lineage log: when, which client, which tool, your query, and
+exactly which passages. The response itself starts with a stamp line naming
+that entry:
+
+```
+[conduit handover h_01JF3K9Q2ZB7M4XA · 6 passages · cite a passage as [passage_id]]
+```
+
+Ask your assistant "what did you base that on?" and it can call
+`kb_sources_used` to list every passage Conduit gave it in this session. If
+it never called Conduit, the tool says "Conduit was not used in this
+session." Or look yourself:
+
+```bash
+conduit lineage list --since 2026-12-01            # newest first
+conduit lineage show h_01JF3K9Q2ZB7M4XA --text     # the exact text sent
+conduit lineage passage chunk_0123456789abcdef     # where one passage went
+conduit lineage passage doc_1a2b3c4d5e6f7a8b       # where a whole file went
+```
+
+To check an answer, save it to a file (or pipe it in with `-`):
+
+```bash
+conduit lineage check --answer-file answer.txt
+pbpaste | conduit lineage check --answer-file -
+```
+
+Each sentence gets one verdict:
+
+| Verdict | Meaning |
+|---|---|
+| quoted | 8 or more words in a row come from one handed-over passage |
+| facts match | Its numbers, dates, file names, code names and names all appear in a passage, with shared wording |
+| facts differ | Close wording to a passage sentence, but a different number, date, path or name |
+| similar meaning | Close in meaning (local embedding model), no conflicting fact |
+| not found | Matches nothing handed over. It may still be true; it did not come from Conduit |
+
+The check is plain text matching plus the configured embedding model, never a
+generative model, so the same answer always gets the same result. With
+`embed.provider: none`, the meaning step is skipped and the report says so.
+The meaning step sends the answer's sentences to the embedding provider; with
+the default local provider that stays on the machine, but an `ollama` host set
+to another machine would receive them.
+
+For Claude Code, point `lineage session` at a session file to see, for each
+reply, which handovers came before it and how the reply checks against them:
+
+```bash
+conduit lineage session ~/.claude/projects/<project>/<session>.jsonl
+```
+
+The log lives in the knowledge base file and never leaves your machine.
+Entries are kept 90 days and sent text 30 days; removing a source deletes the
+text it handed out at once. `conduit lineage verify` checks that no entry was
+edited or removed.
+
 ### Keeping sources fresh
 
 New sources are kept fresh on use: when an AI tool calls Conduit, the MCP
@@ -461,6 +520,8 @@ Nine tools:
 | `kag_query` | Entities and relationships from the knowledge graph (if enabled). |
 | `kb_recall` | Search past conversations (chat sources only). Returns the exact turns with speaker, turn numbers and date. |
 | `kb_get_passages` | Read stored passages around a hit, a range of turns, or a page of a long document, without loading the whole file. |
+| `kb_sources_used` | What Conduit handed to this assistant in this session, newest first, with passage IDs, titles, paths and dates. |
+| `kb_check_answer` | Checks a draft answer against what Conduit handed over, sentence by sentence. |
 
 You rarely need to name these — a well-behaved client picks the right one. If
 your assistant is struggling to find something you know is indexed, asking it
@@ -835,6 +896,13 @@ Global flags, available on every command:
 | `conduit kb recall` | Search past conversations (chat sources) |
 | `conduit kb passages` | Read passages around a hit, by turns, or by position |
 | `conduit kb set-sync` | Set a source to `auto` or `manual` |
+| `conduit lineage list` | Recent handovers: what was handed to which client |
+| `conduit lineage show` | One handover's passages; `--text` prints the exact text sent |
+| `conduit lineage passage` | Every handover that carried a passage or document |
+| `conduit lineage check` | Check an answer against what was handed over |
+| `conduit lineage session` | Report on a Claude Code session file |
+| `conduit lineage verify` | Check the log's hash chain |
+| `conduit lineage prune` | Apply retention now |
 | `conduit kb stats` | Statistics |
 | `conduit kb migrate` | Backfill vectors for already-indexed documents |
 | `conduit kb kag-*` | Knowledge graph operations (opt-in) |

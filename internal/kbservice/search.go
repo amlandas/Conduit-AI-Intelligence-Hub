@@ -85,14 +85,39 @@ func NewSearchRequest(query string) SearchRequest {
 //
 // The last two were previously visible only to the MCP server, which meant the
 // CLI could not tell a user that half the engine had been switched off.
+//
+// Phase 2 adds one key, handover_id, when the handover log is on: the ID of
+// the logged handover, which the plain CLI output prints as its stamp line.
 func (s *Service) Search(ctx context.Context, req SearchRequest) (map[string]interface{}, error) {
+	out, _, err := s.SearchWithStamp(ctx, req)
+	return out, err
+}
+
+// SearchWithStamp is Search plus the stamp line for plain output ("" when the
+// handover log is off).
+func (s *Service) SearchWithStamp(ctx context.Context, req SearchRequest) (map[string]interface{}, string, error) {
+	var hold handoverHolder
+	ctx = context.WithValue(ctx, handoverHolderKey{}, &hold)
 	out, err := s.search(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	s.annotateEmptyResult(ctx, out)
-	return out, nil
+	stamp := ""
+	if hold.h != nil && hold.h.ID != "" {
+		out["handover_id"] = hold.h.ID
+		// The plain CLI output prints no passage IDs, so its stamp does not
+		// ask the reader to cite one.
+		stamp = StampLineShort(hold.h)
+	}
+	return out, stamp, nil
 }
+
+// handoverHolder carries the delivered handover of a CLI search back up to
+// SearchWithStamp through the map-shaped search paths.
+type handoverHolder struct{ h *Handover }
+
+type handoverHolderKey struct{}
 
 // annotateEmptyResult attaches indexing guidance to a zero-hit response.
 //
@@ -139,7 +164,7 @@ func (s *Service) search(ctx context.Context, req SearchRequest) (map[string]int
 		}
 		result, err := s.semantic.Search(ctx, req.Query, s.semanticOpts(req))
 		if err == nil {
-			err = s.deliverSemantic(ctx, result)
+			err = s.deliverSemantic(ctx, req.Query, result)
 		}
 		if err != nil {
 			// A model change is not a transient failure and no retry can clear
@@ -163,7 +188,7 @@ func (s *Service) search(ctx context.Context, req SearchRequest) (map[string]int
 		if err != nil {
 			return nil, fmt.Errorf("fts5 search failed: %w", err)
 		}
-		if result.Results, err = s.deliverHits(ctx, result.Results); err != nil {
+		if result.Results, err = s.deliverHits(ctx, req.Query, result.Results); err != nil {
 			return nil, err
 		}
 		if req.Raw {
@@ -187,7 +212,7 @@ func (s *Service) search(ctx context.Context, req SearchRequest) (map[string]int
 		if err != nil {
 			return nil, fmt.Errorf("hybrid search failed: %w", err)
 		}
-		if result.Results, err = s.deliverHits(ctx, result.Results); err != nil {
+		if result.Results, err = s.deliverHits(ctx, req.Query, result.Results); err != nil {
 			return nil, err
 		}
 		if req.Raw {
@@ -241,7 +266,7 @@ func (s *Service) lexicalFallback(ctx context.Context, req SearchRequest, note s
 	if err != nil {
 		return nil, fmt.Errorf("fts5 search failed: %w", err)
 	}
-	if result.Results, err = s.deliverHits(ctx, result.Results); err != nil {
+	if result.Results, err = s.deliverHits(ctx, req.Query, result.Results); err != nil {
 		return nil, err
 	}
 
@@ -475,17 +500,24 @@ func processFTS5Result(result *kb.SearchResult, mode string) map[string]interfac
 // one exit path). The CLI keeps its v2 response shape and has no size budget,
 // but a policy filter (phase 3) and the handover log (phase 2) see its text
 // exactly as they see the MCP tools'. A hit the policy removes is dropped.
-func (s *Service) deliverHits(ctx context.Context, hits []kb.SearchHit) ([]kb.SearchHit, error) {
-	if len(hits) == 0 {
-		return hits, nil
-	}
-	h := &Handover{Tool: "cli:kb search", NoBudget: true}
+//
+// P2-B10: the query travels with the handover, and a search with no hits is
+// still delivered, so the log can show what was asked and that nothing came
+// back.
+func (s *Service) deliverHits(ctx context.Context, query string, hits []kb.SearchHit) ([]kb.SearchHit, error) {
+	h := &Handover{Tool: "cli:kb search", Query: query, Kind: KindQuery, NoBudget: true}
 	for _, hit := range hits {
 		h.Passages = append(h.Passages, passageFromHit(hit))
 	}
 	h, err := s.Deliver(ctx, h)
 	if err != nil {
 		return nil, err
+	}
+	if hold, ok := ctx.Value(handoverHolderKey{}).(*handoverHolder); ok {
+		hold.h = h
+	}
+	if len(hits) == 0 {
+		return hits, nil
 	}
 	text := make(map[string]string, len(h.Passages))
 	for _, p := range h.Passages {
@@ -504,12 +536,12 @@ func (s *Service) deliverHits(ctx context.Context, hits []kb.SearchHit) ([]kb.Se
 }
 
 // deliverSemantic is deliverHits for raw semantic results.
-func (s *Service) deliverSemantic(ctx context.Context, res *kb.SemanticSearchResult) error {
+func (s *Service) deliverSemantic(ctx context.Context, query string, res *kb.SemanticSearchResult) error {
 	hits := make([]kb.SearchHit, len(res.Results))
 	for i, r := range res.Results {
 		hits[i] = r.ToSearchHit()
 	}
-	delivered, err := s.deliverHits(ctx, hits)
+	delivered, err := s.deliverHits(ctx, query, hits)
 	if err != nil {
 		return err
 	}

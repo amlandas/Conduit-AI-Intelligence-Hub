@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -57,6 +58,9 @@ func exitWith(code int) error { return exitError{code: code} }
 // Execute builds the root command and runs it, returning a process exit code.
 func Execute(v, bt string) int {
 	version, buildTime = v, bt
+	// P2-B1: the build version reaches the MCP handshake and every lineage
+	// entry, instead of a fixed "1.0.0".
+	kbservice.SetBuildVersion(v)
 
 	root := NewRootCommand()
 	err := root.Execute()
@@ -114,6 +118,7 @@ Examples:
 	// its configuration. See applyLogging.
 	root.PersistentPreRun = func(cmd *cobra.Command, args []string) {
 		applyLogging(cmd)
+		currentCommand = cmd.CommandPath()
 	}
 
 	root.AddCommand(kbCmd())
@@ -127,6 +132,7 @@ Examples:
 	root.AddCommand(uninstallCmd())
 	root.AddCommand(ollamaCmd())
 	root.AddCommand(versionCmd())
+	root.AddCommand(lineageCmd())
 
 	addRemovedCommands(root)
 
@@ -254,7 +260,15 @@ func kbPath() string {
 	return cfg.DatabasePath()
 }
 
+// currentCommand is the running command's path ("conduit kb recall"), set by
+// the root command's PersistentPreRun. openKB names the lineage caller after it.
+var currentCommand string
+
 // openKB opens the knowledge base for a command.
+//
+// Phase 2: the service logs every handover this process makes as front end
+// cli, client conduit-cli, with one connection ID per process and the tool
+// "cli:<command>" (cli:kb recall, cli:kb search).
 //
 // Callers must Close the returned service.
 func openKB() (*kbservice.Service, error) {
@@ -262,5 +276,24 @@ func openKB() (*kbservice.Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
-	return kbservice.Open(cfg)
+	svc, err := kbservice.Open(cfg)
+	if err != nil {
+		return nil, err
+	}
+	svc.SetDefaultCaller(cliCaller())
+	return svc, nil
+}
+
+// cliCaller is how the CLI appears in the lineage log.
+func cliCaller() kbservice.Caller {
+	c := kbservice.Caller{
+		FrontEnd:      kbservice.FrontEndCLI,
+		ClientName:    "conduit-cli",
+		ClientVersion: kbservice.BuildVersion(),
+		ConnectionID:  kbservice.NewConnectionID(),
+	}
+	if p := strings.TrimPrefix(currentCommand, "conduit "); p != "" && p != currentCommand {
+		c.Tool = "cli:" + p
+	}
+	return c
 }

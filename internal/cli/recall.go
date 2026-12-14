@@ -39,10 +39,12 @@ type passageJSON struct {
 }
 
 type handoverJSON struct {
-	Query    string        `json:"query,omitempty"`
-	Passages []passageJSON `json:"passages"`
-	Omitted  []string      `json:"omitted,omitempty"`
-	Next     *struct {
+	// HandoverID is the lineage ID (phase 2); empty when lineage is off.
+	HandoverID string        `json:"handover_id,omitempty"`
+	Query      string        `json:"query,omitempty"`
+	Passages   []passageJSON `json:"passages"`
+	Omitted    []string      `json:"omitted,omitempty"`
+	Next       *struct {
 		DocumentID string `json:"document_id"`
 		Start      int    `json:"start"`
 	} `json:"next,omitempty"`
@@ -50,7 +52,7 @@ type handoverJSON struct {
 }
 
 func toHandoverJSON(h *kbservice.Handover) handoverJSON {
-	out := handoverJSON{Query: h.Query, Omitted: h.Omitted, Notes: h.Notes, Passages: []passageJSON{}}
+	out := handoverJSON{HandoverID: h.ID, Query: h.Query, Omitted: h.Omitted, Notes: h.Notes, Passages: []passageJSON{}}
 	for _, p := range h.Passages {
 		pj := passageJSON{
 			PassageID: p.ID, DocumentID: p.DocumentID, Title: p.Title, Path: p.Path, Kind: p.Kind,
@@ -82,6 +84,12 @@ func printHandover(h *kbservice.Handover, jsonOutput bool, empty string) error {
 		return nil
 	}
 	if len(h.Passages) == 0 {
+		// Phase 2: an empty answer is logged too, and still opens with its
+		// stamp line ("· 0 passages").
+		if st := kbservice.StampLine(h); st != "" {
+			fmt.Println(st)
+			fmt.Println()
+		}
 		fmt.Println(empty)
 		return nil
 	}

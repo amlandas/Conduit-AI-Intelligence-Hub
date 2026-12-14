@@ -322,6 +322,9 @@ func runDoctor(ctx context.Context, probeTimeout time.Duration) []check {
 		})
 	}
 
+	// ---- lineage (phase 2) ---------------------------------------------------
+	checks = append(checks, lineageCheck(ctx, svc))
+
 	// ---- MCP client configuration -------------------------------------------
 	checks = append(checks, mcpClientCheck())
 
@@ -591,4 +594,36 @@ func mcpClientCheck() check {
 		Name: "MCP client configured", Status: checkOK,
 		Detail: fmt.Sprintf("%v", configured),
 	}
+}
+
+// lineageCheck reports whether the handover log is on, how many entries it
+// holds, and whether any could not be written (lineage-lost.log).
+func lineageCheck(ctx context.Context, svc *kbservice.Service) check {
+	c := check{Name: "lineage log"}
+	if !svc.LineageEnabled() {
+		c.Status = checkWarn
+		c.Detail = "off: responses to AI clients are not logged"
+		c.Remedy = "set lineage.enabled: true in conduit.yaml"
+		return c
+	}
+	rep, err := svc.LineageVerify(ctx)
+	switch {
+	case err != nil:
+		c.Status, c.Detail = checkWarn, err.Error()
+	case !rep.OK:
+		c.Status = checkFail
+		c.Detail = fmt.Sprintf("hash chain broken at %s: %s", rep.BrokenAt, rep.BrokenReason)
+		c.Remedy = "run 'conduit lineage verify' for details"
+	case rep.LostLogged > 0 || rep.Gaps > 0:
+		// A lost entry is counted twice over: a line in lineage-lost.log,
+		// and the gap the next written entry records. Report it once. The
+		// file covers every process; the gaps survive if the file is gone.
+		lost := max(rep.LostLogged, rep.GapEntries)
+		c.Status = checkWarn
+		c.Detail = fmt.Sprintf("on, %d entries; %d entries could not be written (see %s)", rep.Entries, lost, kbservice.LineageLostFile)
+	default:
+		c.Status = checkOK
+		c.Detail = fmt.Sprintf("on, %d entries, chain intact", rep.Entries)
+	}
+	return c
 }
