@@ -161,15 +161,23 @@ func TestPhase2Model_AC69_AC70_AnswerCheck(t *testing.T) {
 		if g.Verdict != kbservice.VerdictQuoted && g.Verdict != kbservice.VerdictFactsMatch {
 			t.Errorf("AC-69 %s A7-true: %s (%s)", q.ID, g.Verdict, testfix.A7True[q.ID])
 		} else {
-			// The matched passage covers the needle's turn.
+			// The matched passage covers the needle's turn, or the next
+			// turn, where the assistant restates the decision word for word
+			// ("owner Priya"): both are true sources. A later note or another
+			// file is not.
 			found := false
+			var got kbservice.Passage
 			for _, p := range h.Passages {
-				if p.ID == g.PassageID && p.TurnStart <= q.Turn && q.Turn <= p.TurnEnd {
-					found = true
+				if p.ID == g.PassageID {
+					got = p
+					if p.TurnStart <= q.Turn+1 && q.Turn <= p.TurnEnd {
+						found = true
+					}
 				}
 			}
 			if !found {
-				t.Errorf("AC-69 %s: matched passage %s does not cover turn %d", q.ID, g.PassageID, q.Turn)
+				t.Errorf("AC-69 %s: matched passage %s (%s, turns %d-%d) does not cover turn %d or %d",
+					q.ID, g.PassageID, got.Path, got.TurnStart, got.TurnEnd, q.Turn, q.Turn+1)
 			}
 		}
 		bad, err := e.svc.CheckAnswer(ctx, kbservice.CheckRequest{Answer: testfix.A7False[q.ID], ConnectionID: "it-conn", HandoverID: h.ID})

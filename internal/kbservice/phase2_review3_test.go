@@ -5,6 +5,8 @@ package kbservice
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -296,5 +298,45 @@ func TestAC78_OlderDatabaseGainsLineageWithoutReindex(t *testing.T) {
 	}
 	if !strings.HasPrefix(RenderHandover(h), "[conduit handover "+h.ID) {
 		t.Error("recall after upgrade not stamped first")
+	}
+}
+
+// Mac run (real model): with embeddings on, search ranked a later note or
+// the assistant's restatement above the decision turn, and the answer check
+// named whichever came first. It now names the passage that shares the most
+// words with the sentence, whatever the order.
+func TestReview3_FactsMatchNamesTheBestPassageNotTheFirst(t *testing.T) {
+	e := newPhase1Env(t)
+	get := func(where string) Passage {
+		var p Passage
+		if err := e.svc.DB().QueryRow(`SELECT c.chunk_id, c.document_id, c.content, COALESCE(c.turn_start, 0), COALESCE(c.turn_end, 0) FROM kb_chunks c
+			JOIN kb_documents d ON d.document_id = c.document_id WHERE `+where).Scan(&p.ID, &p.DocumentID, &p.Text, &p.TurnStart, &p.TurnEnd); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	dec := get("c.turn_start <= 455 AND c.turn_end >= 455")
+	restate := get("c.turn_start <= 456 AND c.turn_end >= 456")
+	note := get("d.path LIKE '%infra-update%'")
+	name := map[string]string{dec.ID: "decision", restate.ID: "restatement", note.ID: "later note"}
+	for i, order := range [][]Passage{{note, restate, dec}, {restate, note, dec}, {dec, restate, note}} {
+		conn := fmt.Sprint("order", i)
+		h, err := e.svc.Deliver(ctxFor(conn), &Handover{Tool: "kb_search", NoBudget: true, Passages: order})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for ans, want := range map[string][]string{
+			testfix.A7True["P1-g"]: {"decision"},
+			testfix.A7True["P1-e"]: {"decision", "restatement"}, // both say "owner Priya"
+		} {
+			r, err := e.svc.CheckAnswer(ctxFor(conn), CheckRequest{Answer: ans, ConnectionID: conn, HandoverID: h.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := name[r.Sentences[0].PassageID]
+			if !slices.Contains(want, got) {
+				t.Errorf("order %d, %q: named the %s (%s), want %v", i, ans, got, r.Sentences[0].Verdict, want)
+			}
+		}
 	}
 }

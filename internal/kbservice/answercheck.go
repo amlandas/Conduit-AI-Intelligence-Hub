@@ -255,6 +255,7 @@ type unit struct {
 	sentences  []analysed
 	plain      map[string]bool
 	words      map[string]bool // 8-word shingles
+	stems      map[string]bool // plain words cut to prefix3(), to rank equal matches
 	lower      string
 	vec        []float32
 	vecDone    bool
@@ -324,6 +325,7 @@ func (s *Service) checkAgainst(ctx context.Context, answer string, scope []Hando
 		sc := SentenceCheck{Index: i + 1, Text: sent.Text, Verdict: VerdictNotFound}
 		var quoted, facts, differ *unit
 		var differNote *unit
+		factsBest, factsStems := 0, 0
 		for _, u := range units {
 			if u.gone {
 				continue
@@ -332,8 +334,15 @@ func (s *Service) checkAgainst(ctx context.Context, answer string, scope []Hando
 			if !clash && quoted == nil && u.quotes(a) {
 				quoted = u
 			}
-			if !clash && facts == nil && u.factsMatch(a) {
-				facts = u
+			// Several passages can hold every fact (a decision and a later
+			// restatement of it). Name the one that shares the most words
+			// with the sentence; on a tie keep the higher-ranked one. The
+			// first match alone made the answer depend on search ranking.
+			if !clash && u.factsMatch(a) {
+				n, st := u.sharedPlain(a), u.sharedStems(a)
+				if facts == nil || n > factsBest || n == factsBest && st > factsStems {
+					facts, factsBest, factsStems = u, n, st
+				}
 			}
 			if clash && differ == nil {
 				differ = u
@@ -787,6 +796,10 @@ func (u *unit) prepare() {
 			u.plain[p] = true
 		}
 	}
+	u.stems = map[string]bool{}
+	for p := range u.plain {
+		u.stems[prefix3(p)] = true
+	}
 	words := quoteRe.FindAllString(u.lower, -1)
 	u.words = map[string]bool{}
 	for i := 0; i+quoteRunWords <= len(words); i++ {
@@ -858,13 +871,41 @@ func (u *unit) factsMatch(a analysed) bool {
 			}
 		}
 	}
+	return u.sharedPlain(a) >= factsMinShared
+}
+
+// sharedStems counts the sentence's plain words whose stem the passage
+// holds ("owned" and "owner"). Only a tie-break between passages that
+// already match on facts and exact words; never a reason to match.
+func (u *unit) sharedStems(a analysed) int {
+	n := 0
+	for p := range a.plain {
+		if u.stems[prefix3(p)] {
+			n++
+		}
+	}
+	return n
+}
+
+// prefix3 cuts a plain word to its first 3 letters when it has 3 or more,
+// so "own" (owned) and "owner" meet. Only used to break ties.
+func prefix3(w string) string {
+	r := []rune(w)
+	if len(r) >= 3 {
+		return string(r[:3])
+	}
+	return w
+}
+
+// sharedPlain counts the sentence's plain words that the passage holds.
+func (u *unit) sharedPlain(a analysed) int {
 	shared := 0
 	for p := range a.plain {
 		if u.plain[p] {
 			shared++
 		}
 	}
-	return shared >= factsMinShared
+	return shared
 }
 
 // numberWithUnit: the passage sentence has the number followed by the same
